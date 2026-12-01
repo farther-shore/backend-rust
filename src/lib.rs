@@ -1,0 +1,138 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
+//! The Farther Shore backend SDK: verify requests the gateway signed, read
+//! the caller, and report usage.
+//!
+//! Farther Shore's gateway authenticates your customers, enforces their
+//! plans and forwards each request to your backend with an Ed25519
+//! signature. This crate runs in that backend. It is not a client for the
+//! Farther Shore management API.
+//!
+//! # Getting started
+//!
+//! Enable the feature for your framework and wrap your routes:
+//!
+//! | Feature     | Module          | For                                  |
+//! | ----------- | --------------- | ------------------------------------ |
+//! | `axum`      | `axum`          | axum 0.8: the layer and extractors   |
+//! | `actix-web` | `actix`         | actix-web 4: middleware, extractors  |
+//! | `tower`     | `tower`         | hyper, tonic and other tower servers |
+//! | `testing`   | `testing`       | a fake platform for your tests       |
+//!
+//! Each integration verifies every request before your handler runs, and
+//! there is no option to turn that off. A request that fails is answered
+//! with the error's status and the JSON body `{"error": "<code>"}`.
+//!
+//! Without a framework integration, call [`Client::verify_request`]
+//! yourself:
+//!
+//! ```no_run
+//! use farthershore_backend::{Client, Error, IncomingBody, IncomingRequest, ResponseLane, Usage};
+//!
+//! async fn handle(
+//!     fs: &Client,
+//!     headers: &http::HeaderMap,
+//!     body: &[u8],
+//! ) -> Result<Vec<(http::HeaderName, http::HeaderValue)>, Error> {
+//!     let response = ResponseLane::new();
+//!     let request = IncomingRequest {
+//!         method: "POST",
+//!         path: "/v1/widgets",
+//!         raw_query: "",
+//!         headers,
+//!         body: IncomingBody::Bytes(body),
+//!         response: Some(response.clone()),
+//!     };
+//!     let verified = fs.verify_request(request).await?;
+//!
+//!     let caller = verified.require_principal()?;
+//!     println!("request from {}", caller.org_id);
+//!     verified.report(Usage::meter("widgets").value("created", 1)).await?;
+//!
+//!     // Send these with the response: they carry the usage, signed.
+//!     Ok(response.close())
+//! }
+//! ```
+//!
+//! # What a verified request gives you
+//!
+//! A [`Context`] is a request that passed verification. It holds the caller
+//! ([`Context::principal`]), their permissions
+//! ([`Context::has_permission`]), the environment, and the one reporting
+//! verb, [`Context::report`]. A [`Caller`] is a context that is known to
+//! carry a caller.
+//!
+//! # Reporting usage
+//!
+//! [`Context::report`] attaches usage to the response as signed headers while
+//! the response has not started, with no network call. After that it
+//! delivers the usage with one signed call, retried on failure. For a
+//! response produced over time, [`Context::meter_stream`] accumulates usage
+//! and reports it once, even when the caller disconnects.
+//!
+//! # Runtime
+//!
+//! The SDK requires a Tokio runtime. It keeps no state that must survive a
+//! restart. Once its configuration and the gateway's public keys are cached,
+//! verifying a request makes no network call.
+//!
+//! # Feature flags
+//!
+//! `reqwest` and `rustls` are on by default: the SDK calls the Farther Shore
+//! API with [`reqwest`](https://docs.rs/reqwest) over rustls. Use
+//! `native-tls` for the system TLS library, or disable default features and
+//! pass your own [`HttpClient`] to [`ClientBuilder::http_client`].
+
+mod claims;
+mod client;
+mod context;
+mod error;
+mod http_client;
+pub mod integration;
+mod nonce;
+mod permissions;
+mod platform;
+mod request;
+mod shared;
+mod usage;
+mod verify;
+mod webhook_envelope;
+mod webhook_receiver;
+mod webhook_types;
+pub mod webhooks;
+mod wire;
+
+#[cfg(feature = "actix-web")]
+#[cfg_attr(docsrs, doc(cfg(feature = "actix-web")))]
+pub mod actix;
+#[cfg(feature = "axum")]
+#[cfg_attr(docsrs, doc(cfg(feature = "axum")))]
+pub mod axum;
+#[cfg(any(test, feature = "testing"))]
+#[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
+pub mod testing;
+#[cfg(feature = "tower")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tower")))]
+pub mod tower;
+
+pub use claims::{CredentialKind, MemberVia, Principal, SignedContext, Subject};
+pub use client::{Client, ClientBuilder, Health, ReplayProtection, SECRET_KEY_ENV};
+pub use context::{Caller, Context};
+pub use error::{Error, ErrorCode};
+pub use http_client::{BoxError, HttpClient};
+pub use nonce::{MemoryNonceStore, NonceStore};
+pub use permissions::{permission_satisfies, route_permission};
+pub use platform::{Environment, EnvironmentKind, EnvironmentSelector};
+pub use request::{body_hash_exempt, Headers, IncomingBody, IncomingRequest, MAX_BODY_BYTES};
+pub use usage::{ReportError, ReportResult, ResponseLane, StreamMeter, Transport, Usage};
+pub use webhooks::WEBHOOK_PATH;
+
+/// Compiles the README's examples as documentation tests.
+#[cfg(all(doctest, feature = "axum", feature = "actix-web", feature = "testing"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;
+
+/// The version of this SDK.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+mod tests;

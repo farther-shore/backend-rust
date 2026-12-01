@@ -1,0 +1,258 @@
+{
+  "version": 1,
+  "about": "Behaviour every backend SDK host adapter must show, in any language. Build the reference app below with the adapter under test, send each case, and compare. See README.md in this folder.",
+  "caller": {
+    "org": "org-1",
+    "subject": "user-1",
+    "permissions": ["reports:read"]
+  },
+  "app": {
+    "routes": [
+      {
+        "method": "POST",
+        "path": "/v1/echo",
+        "does": "Requires a caller. Reports {meter: calls, values: {calls: 1}} before responding. Responds 200 JSON {body, org, platformHeaders, query}: the parsed request body, the caller's org id, the names of every inbound header starting with x-fs- that the handler can see, and the raw query string."
+      },
+      {
+        "method": "POST",
+        "path": "/v1/admin",
+        "does": "Requires a caller holding the permission admin:write. Responds 200 JSON {ok: true}."
+      },
+      {
+        "method": "POST",
+        "path": "/v1/upload",
+        "does": "Requires a caller. Reads the request body as a stream in the handler. Responds 200 JSON {bytes}: the number of bytes read."
+      },
+      {
+        "method": "GET",
+        "path": "/v1/stream",
+        "does": "Requires a caller. Takes the request's stream meter. Writes the chunks a, b, c; before each, adds {meter: tokens, values: {output_tokens: 2}}. Ends the meter, then ends the response."
+      },
+      {
+        "method": "GET",
+        "path": "/v1/stream-forever",
+        "does": "Requires a caller. Takes the request's stream meter, adds {meter: tokens, values: {output_tokens: 5}}, writes one chunk, and never ends the response or the meter."
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "valid-json",
+      "why": "A signed JSON request reaches the handler with a parsed body and the caller; usage reported before the response rides it as signed headers, with no call to the platform.",
+      "request": {
+        "method": "POST",
+        "path": "/v1/echo",
+        "query": "x=1&y=two",
+        "contentType": "application/json",
+        "body": "{\"q\":1}",
+        "signing": "valid"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "body": {
+            "q": 1
+          },
+          "org": "org-1",
+          "platformHeaders": [],
+          "query": "x=1&y=two"
+        },
+        "usageReportedOnce": {
+          "calls": {
+            "calls": 1
+          }
+        },
+        "usageLane": "response-headers"
+      }
+    },
+    {
+      "id": "unsigned",
+      "why": "Verification is fail-closed: an unsigned request never reaches the handler.",
+      "request": {
+        "method": "POST",
+        "path": "/v1/echo",
+        "contentType": "application/json",
+        "body": "{\"q\":1}",
+        "signing": "none"
+      },
+      "expect": {
+        "status": 401,
+        "json": {
+          "error": "missing_signature"
+        },
+        "handlerRuns": false
+      }
+    },
+    {
+      "id": "tampered-body",
+      "why": "The signature binds the exact request bytes.",
+      "request": {
+        "method": "POST",
+        "path": "/v1/echo",
+        "contentType": "application/json",
+        "body": "{\"q\":2}",
+        "signedBody": "{\"q\":1}",
+        "signing": "valid"
+      },
+      "expect": {
+        "status": 401,
+        "json": {
+          "error": "body_hash_mismatch"
+        },
+        "handlerRuns": false
+      }
+    },
+    {
+      "id": "no-caller",
+      "why": "A verified request with no caller identity is refused where the route needs one.",
+      "request": {
+        "method": "POST",
+        "path": "/v1/echo",
+        "contentType": "application/json",
+        "body": "{\"q\":1}",
+        "signing": "valid-no-caller"
+      },
+      "expect": {
+        "status": 401,
+        "json": {
+          "error": "principal_required"
+        },
+        "handlerRuns": false
+      }
+    },
+    {
+      "id": "permission-denied",
+      "why": "A caller without the route's permission is refused with 403.",
+      "request": {
+        "method": "POST",
+        "path": "/v1/admin",
+        "signing": "valid"
+      },
+      "expect": {
+        "status": 403,
+        "json": {
+          "error": "permission_denied"
+        }
+      }
+    },
+    {
+      "id": "exempt-upload",
+      "why": "A body whose content type is exempt from hashing is signed as a marker and left unread for the handler to stream.",
+      "request": {
+        "method": "POST",
+        "path": "/v1/upload",
+        "contentType": "application/octet-stream",
+        "body": "12345",
+        "signing": "valid-stream-marker"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "bytes": 5
+        }
+      }
+    },
+    {
+      "id": "replay",
+      "why": "The same signed request is accepted once.",
+      "request": {
+        "method": "POST",
+        "path": "/v1/echo",
+        "contentType": "application/json",
+        "body": "{\"q\":1}",
+        "signing": "valid",
+        "sendTwice": true
+      },
+      "expect": {
+        "status": 401,
+        "json": {
+          "error": "replayed_nonce"
+        }
+      }
+    },
+    {
+      "id": "malformed-json",
+      "why": "A signed body that is not valid JSON is the caller's mistake: 400, never a crash.",
+      "request": {
+        "method": "POST",
+        "path": "/v1/echo",
+        "contentType": "application/json",
+        "body": "{nope",
+        "signing": "valid"
+      },
+      "expect": {
+        "status": 400,
+        "handlerRuns": false
+      }
+    },
+    {
+      "id": "body-too-large",
+      "why": "A body over the platform ceiling is refused with 413.",
+      "request": {
+        "method": "POST",
+        "path": "/v1/echo",
+        "contentType": "application/json",
+        "bodyBytes": 10485761,
+        "signing": "valid"
+      },
+      "expect": {
+        "status": 413,
+        "json": {
+          "error": "body_too_large"
+        },
+        "handlerRuns": false
+      }
+    },
+    {
+      "id": "stream-complete",
+      "why": "A streamed response is billed exactly once with the sum of what was added: on the response headers if they were still open when the meter ended, otherwise after the stream.",
+      "request": {
+        "method": "GET",
+        "path": "/v1/stream",
+        "signing": "valid"
+      },
+      "expect": {
+        "status": 200,
+        "text": "abc",
+        "usageReportedOnce": {
+          "tokens": {
+            "output_tokens": 6
+          }
+        }
+      }
+    },
+    {
+      "id": "stream-client-disconnect",
+      "why": "A caller that disconnects mid-stream is billed for what was produced.",
+      "request": {
+        "method": "GET",
+        "path": "/v1/stream-forever",
+        "signing": "valid",
+        "disconnectAfterFirstChunk": true
+      },
+      "expect": {
+        "status": 200,
+        "usageReportedOnce": {
+          "tokens": {
+            "output_tokens": 5
+          }
+        }
+      }
+    },
+    {
+      "id": "webhook-wrong-method",
+      "why": "Every adapter answers platform webhooks on /_fs/webhooks itself; only POST is accepted.",
+      "request": {
+        "method": "GET",
+        "path": "/_fs/webhooks",
+        "signing": "none"
+      },
+      "expect": {
+        "status": 405,
+        "json": {
+          "error": "method_not_allowed"
+        }
+      }
+    }
+  ]
+}

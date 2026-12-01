@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    # Weekly, so a new advisory or a dependency release that breaks the build
+    # is noticed even when nothing here has changed.
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
+
+jobs:
+  test:
+    name: Test on ${{ matrix.rust }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: [stable, msrv]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        env:
+          RUST: ${{ matrix.rust }}
+        run: |
+          set -euo pipefail
+          if [ "$RUST" = "msrv" ]; then
+            RUST="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          fi
+          rustup toolchain install "$RUST" --profile minimal --component rustfmt --component clippy
+          rustup default "$RUST"
+          rustc --version
+      # Every framework integration is optional, so the crate must build and
+      # pass its tests with none of them, with each alone, and with all.
+      - name: Build each feature set
+        run: |
+          set -euo pipefail
+          for features in "" "tower" "axum" "actix-web" "testing" "reqwest,rustls" "reqwest,native-tls"; do
+            echo "::group::features: ${features:-none}"
+            cargo check --no-default-features --features "$features"
+            echo "::endgroup::"
+          done
+          cargo check --all-features
+      - name: Test each feature set
+        if: matrix.rust == 'stable'
+        run: |
+          set -euo pipefail
+          for features in "" "tower" "axum" "actix-web" "testing"; do
+            echo "::group::features: ${features:-none}"
+            cargo test --no-default-features --features "$features"
+            echo "::endgroup::"
+          done
+          cargo test --all-features
+
+  lint:
+    name: Format, lint, document and package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      # Pinned: a new compiler brings new lints, and the lint job should only
+      # change when this file does.
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+          rustup default 1.100.0
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Lint each feature set
+        run: |
+          set -euo pipefail
+          for features in "" "tower" "axum" "actix-web" "testing" "reqwest,rustls" "reqwest,native-tls"; do
+            echo "::group::features: ${features:-none}"
+            cargo clippy --no-default-features --features "$features" -- -D warnings
+            echo "::endgroup::"
+          done
+          cargo clippy --all-features --all-targets -- -D warnings
+      - name: Build the documentation
+        run: cargo doc --no-deps --all-features
+      - name: Check the crate packages
+        run: cargo package
+
+  dependencies:
+    name: Check dependencies for advisories and licences
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          tool-version: "0.22.2"
+          command: check advisories licenses sources

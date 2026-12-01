@@ -1,0 +1,102 @@
+[package]
+name = "farthershore-backend"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Farther Shore backend SDK: verify gateway-signed requests, read the caller, report usage."
+license = "MIT"
+repository = "https://github.com/farther-shore/backend-rust"
+homepage = "https://farthershore.com"
+documentation = "https://docs.rs/farthershore-backend"
+readme = "README.md"
+keywords = ["farthershore", "middleware", "billing", "axum", "actix"]
+categories = ["web-programming", "authentication", "api-bindings"]
+include = ["src/**", "!src/tests.rs", "README.md", "LICENSE"]
+
+[lib]
+name = "farthershore_backend"
+
+[dependencies]
+arc-swap = "1"
+base64 = "0.23"
+bytes = "1"
+ed25519-dalek = "3"
+getrandom = "0.4"
+hmac = "0.13"
+http = "1"
+httpdate = "1"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+actix-web = { version = "4.9", default-features = false, optional = true }
+axum = { version = "0.8", default-features = false, features = ["original-uri"], optional = true }
+futures-core = { version = "0.3", default-features = false, optional = true }
+http-body = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+pin-project-lite = { version = "0.2", optional = true }
+reqwest = { version = "0.13", default-features = false, optional = true }
+tower-layer = { version = "0.3", optional = true }
+tower-service = { version = "0.3", optional = true }
+
+[features]
+default = ["reqwest", "rustls"]
+reqwest = ["dep:reqwest"]
+rustls = ["reqwest", "reqwest/rustls"]
+native-tls = ["reqwest", "reqwest/native-tls"]
+tower = ["dep:tower-layer", "dep:tower-service", "dep:http-body", "dep:http-body-util", "dep:pin-project-lite"]
+axum = ["tower", "dep:axum"]
+actix-web = ["dep:actix-web", "dep:futures-core", "dep:pin-project-lite"]
+testing = []
+
+[[bench]]
+name = "verify"
+harness = false
+required-features = ["testing"]
+
+[[test]]
+name = "concurrency"
+required-features = ["testing"]
+
+[[test]]
+name = "adapters"
+required-features = ["testing", "axum", "actix-web"]
+
+[[test]]
+name = "conformance"
+required-features = ["testing", "axum", "actix-web"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+missing_debug_implementations = "deny"
+
+# The library returns errors and logs through the `log` facade: it never
+# prints, exits, or panics on input.
+[lints.clippy]
+cognitive_complexity = "deny"
+dbg_macro = "deny"
+exit = "deny"
+expect_used = "deny"
+panic = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+todo = "deny"
+too_many_lines = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dev-dependencies]
+actix-web = { version = "4.9", default-features = false, features = ["macros"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+futures-util = { version = "0.3", default-features = false }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service", "http1", "server"] }
+reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }

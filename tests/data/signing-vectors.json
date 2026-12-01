@@ -1,0 +1,132 @@
+{
+  "description": "Golden cross-language runtime signing vectors. Every SDK must reproduce the canonical string and verify the committed Ed25519 signature. The final environment-id line binds the hostname-resolved environment; empty identifies production.",
+  "algorithm": "Ed25519",
+  "signatureEncoding": "base64url",
+  "key": {
+    "kid": "fs-runtime-test-2026",
+    "note": "FIXED TEST KEY — golden vectors only, never a production signer.",
+    "privateJwk": {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "d": "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A",
+      "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+    },
+    "publicJwk": {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+    }
+  },
+  "vectors": [
+    {
+      "name": "get-no-body-no-query",
+      "bodyUtf8": null,
+      "streamingExempt": false,
+      "input": {
+        "method": "GET",
+        "path": "/v1/status",
+        "query": "",
+        "requestId": "req_0000000000000001",
+        "timestamp": 1750000000,
+        "businessId": "prod_alpha",
+        "backendId": "be_default",
+        "routeId": "route_status",
+        "policyVersion": "pv_1",
+        "bodyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "environmentId": ""
+      },
+      "expectedCanonicalString": "method:GET\npath:/v1/status\nquery:\nbody-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nrequest-id:req_0000000000000001\ntimestamp:1750000000\nbusiness-id:prod_alpha\nbackend-id:be_default\nroute-id:route_status\npolicy-version:pv_1\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nenvironment-id:",
+      "expectedSignatureB64Url": "Q80g4gKD1jLFJoN_wSEN1A-y-L7OaTaL2p3bD9snoZzDQ8KaJB2yj5leZbI-_92wFVlnWfBjdpfw9WGphwLEDQ",
+      "contextTokenUtf8": null
+    },
+    {
+      "name": "post-json-body-with-query",
+      "bodyUtf8": "{\"model\":\"x\",\"n\":3}",
+      "streamingExempt": false,
+      "input": {
+        "method": "post",
+        "path": "/v1/chat/completions",
+        "query": "stream=false&beta=true",
+        "requestId": "req_0000000000000002",
+        "timestamp": 1750000123,
+        "businessId": "prod_beta",
+        "backendId": "be_chat",
+        "routeId": "route_chat",
+        "policyVersion": "pv_7",
+        "bodyHash": "159b3c5c102ab31175608055ee1d4c8164fa08e492816959716fad0560cb3cdb",
+        "contextHash": "620d7508d838c36883173271393e8b1963eeb89e161df44210ddf01e9fe59535",
+        "environmentId": "env_preview_a"
+      },
+      "expectedCanonicalString": "method:POST\npath:/v1/chat/completions\nquery:stream=false&beta=true\nbody-hash:159b3c5c102ab31175608055ee1d4c8164fa08e492816959716fad0560cb3cdb\nrequest-id:req_0000000000000002\ntimestamp:1750000123\nbusiness-id:prod_beta\nbackend-id:be_chat\nroute-id:route_chat\npolicy-version:pv_7\ncontext-hash:620d7508d838c36883173271393e8b1963eeb89e161df44210ddf01e9fe59535\nenvironment-id:env_preview_a",
+      "expectedSignatureB64Url": "2nl-zPZGiY8YSqndLTfogh5ufv5ga8Ov0XttPgQ_eeTAHFqQTJ4cO3WwZ-0vjEXr5SnJvVero7IUzCQI1Q0ICw",
+      "contextTokenUtf8": "fsctx.eyJjdiI6Miwic3ViIjoibWVtXzEiLCJvcmciOiJvcmdfMSJ9.v1"
+    },
+    {
+      "name": "query-sorting-and-method-uppercase",
+      "bodyUtf8": "hello world",
+      "streamingExempt": false,
+      "input": {
+        "method": "Put",
+        "path": "/v1/items/42",
+        "query": "z=1&a=2&a=1&m=&b=qux",
+        "requestId": "req_0000000000000003",
+        "timestamp": 1750009999,
+        "businessId": "prod_gamma",
+        "backendId": "be_two",
+        "routeId": "",
+        "policyVersion": "pv_12",
+        "bodyHash": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "environmentId": ""
+      },
+      "expectedCanonicalString": "method:PUT\npath:/v1/items/42\nquery:z=1&a=2&a=1&m=&b=qux\nbody-hash:b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9\nrequest-id:req_0000000000000003\ntimestamp:1750009999\nbusiness-id:prod_gamma\nbackend-id:be_two\nroute-id:\npolicy-version:pv_12\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nenvironment-id:",
+      "expectedSignatureB64Url": "XgTr2AVOfR0VV8zb6Uhw7Go0O-pmRmKfxG0TZRNl1TDxMDpRg0UgQJk0VlywzgkIhMxE0ToL3W7XrKYOmy3pCg",
+      "contextTokenUtf8": null
+    },
+    {
+      "name": "streaming-exempt-body",
+      "bodyUtf8": null,
+      "streamingExempt": true,
+      "input": {
+        "method": "POST",
+        "path": "/v1/stream",
+        "query": "",
+        "requestId": "req_0000000000000004",
+        "timestamp": 1750100000,
+        "businessId": "prod_delta",
+        "backendId": "be_stream",
+        "routeId": "route_stream",
+        "policyVersion": "pv_3",
+        "bodyHash": "STREAM",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "environmentId": "env_preview_a"
+      },
+      "expectedCanonicalString": "method:POST\npath:/v1/stream\nquery:\nbody-hash:STREAM\nrequest-id:req_0000000000000004\ntimestamp:1750100000\nbusiness-id:prod_delta\nbackend-id:be_stream\nroute-id:route_stream\npolicy-version:pv_3\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nenvironment-id:env_preview_a",
+      "expectedSignatureB64Url": "1ojWIl4Zrbn-POMOdufLgEzobhW-BhzFhi5lTn7quGWY85BI8ZOAk5ZROjCeqScKsLf4fupVIbBQKmSYSUEzAw",
+      "contextTokenUtf8": null
+    },
+    {
+      "name": "unicode-path-and-query",
+      "bodyUtf8": "{\"q\":\"café ☕\"}",
+      "streamingExempt": false,
+      "input": {
+        "method": "POST",
+        "path": "/v1/search",
+        "query": "q=caf%C3%A9&tag=%E2%98%95",
+        "requestId": "req_0000000000000005",
+        "timestamp": 1750200000,
+        "businessId": "prod_epsilon",
+        "backendId": "be_search",
+        "routeId": "route_search",
+        "policyVersion": "pv_9",
+        "bodyHash": "35dc948c8b613e71d750930f3984a4fb1c29e623c9b1c1145275508c364f9042",
+        "contextHash": "d026ff5e147eaabfb1e23969cd91da979d484ca2f3cdd498210f6240a6b3b5e3",
+        "environmentId": ""
+      },
+      "expectedCanonicalString": "method:POST\npath:/v1/search\nquery:q=caf%C3%A9&tag=%E2%98%95\nbody-hash:35dc948c8b613e71d750930f3984a4fb1c29e623c9b1c1145275508c364f9042\nrequest-id:req_0000000000000005\ntimestamp:1750200000\nbusiness-id:prod_epsilon\nbackend-id:be_search\nroute-id:route_search\npolicy-version:pv_9\ncontext-hash:d026ff5e147eaabfb1e23969cd91da979d484ca2f3cdd498210f6240a6b3b5e3\nenvironment-id:",
+      "expectedSignatureB64Url": "CrmBif1bJZ38_RIdfFXBQ8EaS8tR8LYczjFtmDv4jVASPq68SFbxcXX2ikmMcCzNG-9exhurT3MPhRbKhFreAg",
+      "contextTokenUtf8": "fsctx.eyJjdiI6Miwic3ViIjoic3ZjXzEifQ.v1"
+    }
+  ]
+}
