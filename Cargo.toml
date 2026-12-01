@@ -1,6 +1,6 @@
 [package]
 name = "farthershore-backend"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Farther Shore backend SDK: verify gateway-signed requests, read the caller, report usage."
