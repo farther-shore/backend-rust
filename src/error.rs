@@ -1,172 +1,61 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
-/// A stable, machine-readable reason a request was refused. Every Farther
-/// Shore backend SDK uses the same codes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ErrorCode {
-    /// The request carries no `x-fs-signature` header.
-    MissingSignature,
-    /// A required platform header is missing or cannot be decoded.
-    MalformedSignature,
-    /// The signing key is not one the platform publishes.
-    UnknownKeyId,
-    /// The platform's configuration or keys could not be loaded.
-    JwksUnavailable,
-    /// The signature does not match the request.
-    BadSignature,
-    /// The body is not the one that was signed.
-    BodyHashMismatch,
-    /// The request was signed for another business or backend.
-    RouteMismatch,
-    /// The timestamp is just outside the replay window.
-    ClockSkew,
-    /// The timestamp is outside the replay window.
-    ExpiredSignature,
-    /// The request id has been seen before.
-    ReplayedNonce,
-    /// The body is larger than [`MAX_BODY_BYTES`](crate::MAX_BODY_BYTES).
-    BodyTooLarge,
-    /// The request is for an environment this secret key does not serve.
-    EnvironmentMismatch,
-    /// The signed environment is not one the business has.
-    EnvironmentUnknown,
-    /// No secret key was configured.
-    MissingToken,
-    /// The secret key is malformed or was rejected by the platform.
-    InvalidToken,
-    /// There is no verified context, or its caller claims are invalid.
-    ContextUnverified,
-    /// The operation needs a member and the caller is not one.
-    MemberSubjectRequired,
-    /// The operation needs a service account and the caller is not one.
-    ServiceSubjectRequired,
-    /// The platform refused the request's surface.
-    SurfaceNotAllowed,
-    /// The signature is valid but this backend does not serve the signed
-    /// route, even after refreshing its configuration.
-    RouteUnknown,
-    /// The request is verified but carries no caller, where one is needed.
-    PrincipalRequired,
-    /// The caller lacks a required permission.
-    PermissionDenied,
-    /// A meter, measure or dimension key is malformed.
-    InvalidMeterKey,
-    /// A usage value is malformed.
-    InvalidMeterValue,
-    /// A `units_consumed` entry is malformed.
-    InvalidUnitsConsumed,
-    /// The handler failed for a reason that is not the caller's fault, such
-    /// as usage that could not be recorded. Answered with 500.
-    Internal,
-}
+use http::StatusCode;
 
-impl ErrorCode {
-    /// The code as it appears on the wire, such as `"bad_signature"`.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::MissingSignature => "missing_signature",
-            Self::MalformedSignature => "malformed_signature",
-            Self::UnknownKeyId => "unknown_key_id",
-            Self::JwksUnavailable => "jwks_unavailable",
-            Self::BadSignature => "bad_signature",
-            Self::BodyHashMismatch => "body_hash_mismatch",
-            Self::RouteMismatch => "route_mismatch",
-            Self::ClockSkew => "clock_skew",
-            Self::ExpiredSignature => "expired_signature",
-            Self::ReplayedNonce => "replayed_nonce",
-            Self::BodyTooLarge => "body_too_large",
-            Self::EnvironmentMismatch => "environment_mismatch",
-            Self::EnvironmentUnknown => "environment_unknown",
-            Self::MissingToken => "missing_token",
-            Self::InvalidToken => "invalid_token",
-            Self::ContextUnverified => "context_unverified",
-            Self::MemberSubjectRequired => "member_subject_required",
-            Self::ServiceSubjectRequired => "service_subject_required",
-            Self::SurfaceNotAllowed => "surface_not_allowed",
-            Self::RouteUnknown => "route_unknown",
-            Self::PrincipalRequired => "principal_required",
-            Self::PermissionDenied => "permission_denied",
-            Self::InvalidMeterKey => "invalid_meter_key",
-            Self::InvalidMeterValue => "invalid_meter_value",
-            Self::InvalidUnitsConsumed => "invalid_units_consumed",
-            Self::Internal => "internal_error",
-        }
-    }
+use crate::vocabulary::ErrorCode;
+use crate::wire;
 
-    /// The HTTP status a verification failure with this code is answered
-    /// with: 413 for `body_too_large`, 403 for `surface_not_allowed` and
-    /// `route_unknown`, 500 for `internal_error`, and 401 otherwise.
-    pub const fn status(self) -> u16 {
-        match self {
-            Self::Internal => 500,
-            Self::BodyTooLarge => 413,
-            Self::SurfaceNotAllowed | Self::RouteUnknown => 403,
-            _ => 401,
-        }
-    }
+/// The cause of an [`Error`], from [`std::error::Error::source`].
+pub(crate) type Source = Arc<dyn std::error::Error + Send + Sync>;
 
-    /// Codes the platform itself may return when the SDK loads its
-    /// configuration.
-    pub(crate) fn from_platform(code: &str) -> Option<Self> {
-        const KNOWN: [ErrorCode; 19] = [
-            ErrorCode::MissingSignature,
-            ErrorCode::MalformedSignature,
-            ErrorCode::UnknownKeyId,
-            ErrorCode::JwksUnavailable,
-            ErrorCode::BadSignature,
-            ErrorCode::BodyHashMismatch,
-            ErrorCode::RouteMismatch,
-            ErrorCode::ClockSkew,
-            ErrorCode::ExpiredSignature,
-            ErrorCode::ReplayedNonce,
-            ErrorCode::BodyTooLarge,
-            ErrorCode::EnvironmentMismatch,
-            ErrorCode::EnvironmentUnknown,
-            ErrorCode::MissingToken,
-            ErrorCode::InvalidToken,
-            ErrorCode::ContextUnverified,
-            ErrorCode::MemberSubjectRequired,
-            ErrorCode::ServiceSubjectRequired,
-            ErrorCode::SurfaceNotAllowed,
-        ];
-        KNOWN.into_iter().find(|known| known.as_str() == code)
-    }
-}
-
-impl fmt::Display for ErrorCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Returned when a request fails verification, when a caller or permission is
-/// required and missing, or when the SDK cannot start.
+/// The one error type of this SDK: a request that failed verification, a
+/// caller or permission that is required and missing, or a client that
+/// cannot be built.
 ///
 /// The framework integrations answer it with [`Error::status`] and the JSON
-/// body from [`Error::body`]: `{"error": "<code>"}`.
+/// body from [`Error::body`]: `{"error": "<code>"}`. Branch on
+/// [`Error::code`]:
+///
+/// ```
+/// use farthershore_backend::{Error, ErrorCode};
+///
+/// fn describe(error: &Error) -> &'static str {
+///     match error.code() {
+///         ErrorCode::PermissionDenied => "the caller lacks a permission",
+///         ErrorCode::ExpiredSignature | ErrorCode::ClockSkew => "check the server clock",
+///         _ => "refused",
+///     }
+/// }
+/// # let _ = describe;
+/// ```
 #[derive(Clone, Debug)]
 pub struct Error {
     code: ErrorCode,
-    status: u16,
+    status: StatusCode,
     message: String,
     details: BTreeMap<String, String>,
     required_permission: Option<String>,
+    source: Option<Source>,
 }
 
 impl Error {
+    /// An error answered with its code's status from
+    /// [`ErrorCode::status`]. A code that is never an HTTP answer, such as
+    /// `invalid_configuration`, is answered with 500 if a handler returns it.
     pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self::with_status(code, code.status(), message)
-    }
-
-    pub(crate) fn with_status(code: ErrorCode, status: u16, message: impl Into<String>) -> Self {
+        let status = match code.status() {
+            Some(status) => status,
+            None => StatusCode::INTERNAL_SERVER_ERROR,
+        };
         Self {
             code,
             status,
             message: message.into(),
             details: BTreeMap::new(),
             required_permission: None,
+            source: None,
         }
     }
 
@@ -180,32 +69,46 @@ impl Error {
         self
     }
 
+    pub(crate) fn caused_by(mut self, source: Source) -> Self {
+        self.source = Some(source);
+        self
+    }
+
     /// The stable reason for the refusal.
+    #[must_use]
     pub fn code(&self) -> ErrorCode {
         self.code
     }
 
     /// The HTTP status to respond with.
-    pub fn status(&self) -> u16 {
+    #[must_use]
+    pub fn status(&self) -> StatusCode {
         self.status
     }
 
     /// A description for logs. It is never sent to the caller.
+    #[must_use]
     pub fn message(&self) -> &str {
         &self.message
     }
 
     /// The permission a `permission_denied` error was raised for.
+    #[must_use]
     pub fn required_permission(&self) -> Option<&str> {
         self.required_permission.as_deref()
     }
 
     /// The JSON response body: `{"error": "<code>"}` plus any details, such
     /// as the `routeId` of a `route_unknown` error.
+    #[must_use]
     pub fn body(&self) -> String {
-        let mut body = self.details.clone();
-        body.insert("error".to_owned(), self.code.as_str().to_owned());
-        serde_json::to_string(&body).unwrap_or_else(|_| r#"{"error":"internal_error"}"#.to_owned())
+        let mut body: serde_json::Map<String, serde_json::Value> = self
+            .details
+            .iter()
+            .map(|(key, value)| (key.clone(), value.as_str().into()))
+            .collect();
+        body.insert(wire::ERROR_KEY.to_owned(), self.code.as_str().into());
+        serde_json::Value::Object(body).to_string()
     }
 }
 
@@ -215,4 +118,11 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.source {
+            Some(source) => Some(source.as_ref()),
+            None => None,
+        }
+    }
+}

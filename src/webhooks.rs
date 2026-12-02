@@ -35,18 +35,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use serde_json::{Map, Value};
 
-use crate::error::{Error, ErrorCode};
+use http::{Method, StatusCode};
+use serde::Serialize;
+
+use crate::error::Error;
 use crate::http_client::{BoxError, Clock};
+use crate::names;
 use crate::platform::Environment;
 use crate::request::Headers;
 use crate::usage::BoxFuture;
+use crate::vocabulary::ErrorCode;
+pub use crate::vocabulary::{
+    WebhookClaim, WebhookEventType, WebhookOutcome, WebhookVerifyError, WEBHOOK_PATH,
+};
 use crate::webhook_envelope::{envelope_is_well_formed, environment_label, text};
-pub use crate::webhook_types::{WebhookEventType, WebhookRejectionReason, WebhookVerifyError};
+pub use crate::webhook_types::WebhookRejectionReason;
 use crate::wire;
-
-/// Where the platform delivers webhooks. The framework integrations answer
-/// it themselves, so it never reaches your handlers.
-pub const WEBHOOK_PATH: &str = "/_fs/webhooks";
 
 /// The default cap on a delivery body (1 MiB).
 pub const WEBHOOK_MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -54,10 +58,9 @@ pub const WEBHOOK_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Deliveries whose timestamp is further than this from now are refused.
 pub const WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS: u64 = 300;
 
-const HEADER_ID: &str = "webhook-id";
-const HEADER_TIMESTAMP: &str = "webhook-timestamp";
-const HEADER_SIGNATURE: &str = "webhook-signature";
 const SECRET_PREFIX: &str = "fswh_";
+const LEGACY_SECRET_PREFIX: &str = "whsec_";
+const SIGNATURE_PREFIX: &str = "v1,";
 
 /// A delivery whose signature and timestamp were accepted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,9 +84,9 @@ impl DeliveryHeaders {
     pub(crate) fn read(headers: &dyn Headers) -> Self {
         let get = |name: &str| headers.get(name).unwrap_or_default().to_owned();
         Self {
-            id: get(HEADER_ID),
-            timestamp: get(HEADER_TIMESTAMP),
-            signature: get(HEADER_SIGNATURE),
+            id: get(names::HEADER_WEBHOOK_ID),
+            timestamp: get(names::HEADER_WEBHOOK_TIMESTAMP),
+            signature: get(names::HEADER_WEBHOOK_SIGNATURE),
         }
     }
 }
@@ -94,12 +97,15 @@ impl DeliveryHeaders {
 fn secret_key_bytes(secret: &str) -> Option<Vec<u8>> {
     let key = match secret
         .strip_prefix(SECRET_PREFIX)
-        .or_else(|| secret.strip_prefix("whsec_"))
+        .or_else(|| secret.strip_prefix(LEGACY_SECRET_PREFIX))
     {
         Some(encoded) => wire::decode_standard_base64(encoded)?,
         None => secret.as_bytes().to_vec(),
     };
-    (!key.is_empty()).then_some(key)
+    if key.is_empty() {
+        return None;
+    }
+    Some(key)
 }
 
 fn signed_content(id: &str, timestamp: u64, body: &[u8]) -> Vec<u8> {
@@ -114,7 +120,12 @@ pub(crate) fn signature_header(secrets: &[&str], id: &str, timestamp: u64, body:
     secrets
         .iter()
         .filter_map(|secret| secret_key_bytes(secret))
-        .map(|key| format!("v1,{}", wire::hmac_standard_base64(&key, &content)))
+        .map(|key| {
+            format!(
+                "{SIGNATURE_PREFIX}{}",
+                wire::hmac_standard_base64(&key, &content)
+            )
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -145,7 +156,7 @@ pub(crate) fn verify_delivery<S: AsRef<str>>(
     let presented: Vec<Vec<u8>> = delivery
         .signature
         .split(' ')
-        .filter_map(|entry| entry.strip_prefix("v1,"))
+        .filter_map(|entry| entry.strip_prefix(SIGNATURE_PREFIX))
         .filter_map(wire::decode_standard_base64)
         .collect();
     let content = signed_content(&delivery.id, timestamp, body);
@@ -416,24 +427,6 @@ pub struct WebhookDelivery {
     pub signed_at: SystemTime,
 }
 
-/// The outcome of [`WebhookStore::claim`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum WebhookClaim {
-    /// Unseen: the caller holds the lease named by `token` and settles it.
-    Fresh {
-        /// Identifies this lease to [`WebhookStore::settle`].
-        token: String,
-    },
-    /// Another delivery of this id is still running. The receiver answers 503
-    /// and the platform retries.
-    InFlight,
-    /// Already handled. The receiver answers 200 without running the handler.
-    Processed,
-    /// The store cannot retain the id. The handler runs without a lease.
-    Saturated,
-}
-
 /// How a claimed delivery ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -475,6 +468,7 @@ type Handler = Arc<
 /// own, with no client, set the endpoint's secret with
 /// [`secret`](Self::secret) and call [`handle`](Self::handle).
 #[derive(Clone)]
+#[must_use]
 pub struct Webhooks {
     pub(crate) secrets: Vec<String>,
     handlers: HashMap<WebhookEventType, Handler>,
@@ -606,10 +600,9 @@ impl Webhooks {
         {
             return Ok(());
         }
-        Err(Error::with_status(
-            ErrorCode::InvalidToken,
-            500,
-            "a configured webhook signing secret is empty or malformed: expected a non-empty fswh_ secret",
+        Err(Error::new(
+            ErrorCode::InvalidConfiguration,
+            format!("a configured webhook signing secret is empty or malformed: expected a non-empty {SECRET_PREFIX} secret"),
         ))
     }
 
@@ -646,9 +639,9 @@ impl Webhooks {
             Err(reason) => return WebhookResponse::rejected(reason.into()),
         };
         let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
-            return WebhookResponse::rejected(WebhookRejectionReason::InvalidJson);
+            return WebhookResponse::rejected(ErrorCode::InvalidJson.into());
         };
-        let invalid = || WebhookResponse::rejected(WebhookRejectionReason::InvalidEnvelope);
+        let invalid = || WebhookResponse::rejected(ErrorCode::InvalidEnvelope.into());
         let Some(envelope) = parsed.as_object() else {
             return invalid();
         };
@@ -664,16 +657,20 @@ impl Webhooks {
             return invalid();
         }
         let known = WebhookEventType::parse(event_type);
-        if known.is_some() && !envelope_is_well_formed(envelope, event_type) {
-            return invalid();
+        if let Some(known) = known {
+            if !envelope_is_well_formed(envelope, known) {
+                return invalid();
+            }
         }
 
         let mut token = None;
         if let Some(store) = &self.store {
             match store.claim(id).await {
-                Err(_) => return WebhookResponse::failed(503, "store_unavailable", id),
+                Err(_) => return WebhookResponse::failed(ErrorCode::StoreUnavailable, id),
                 Ok(WebhookClaim::Processed) => return WebhookResponse::duplicate(id, known),
-                Ok(WebhookClaim::InFlight) => return WebhookResponse::failed(503, "in_flight", id),
+                Ok(WebhookClaim::InFlight) => {
+                    return WebhookResponse::failed(ErrorCode::InFlight, id)
+                }
                 Ok(WebhookClaim::Fresh { token: lease }) => token = Some(lease),
                 Ok(WebhookClaim::Saturated) => {}
             }
@@ -711,20 +708,20 @@ impl Webhooks {
                 let _ = handler(event, delivery).await;
             }
             settle(WebhookSettlement::Processed).await;
-            return WebhookResponse::acknowledged("unknown_type", id);
+            return WebhookResponse::acknowledged(WebhookOutcome::UnknownType, id);
         };
         let Some(handler) = self.handlers.get(&known) else {
             settle(WebhookSettlement::Processed).await;
-            return WebhookResponse::acknowledged("ignored", id);
+            return WebhookResponse::acknowledged(WebhookOutcome::Ignored, id);
         };
         match handler(event, delivery).await {
             Ok(()) => {
                 settle(WebhookSettlement::Processed).await;
-                WebhookResponse::acknowledged("handled", id)
+                WebhookResponse::acknowledged(WebhookOutcome::Handled, id)
             }
             Err(_) => {
                 settle(WebhookSettlement::Release).await;
-                WebhookResponse::failed(500, "handler_error", id)
+                WebhookResponse::failed(ErrorCode::HandlerError, id)
             }
         }
     }
@@ -745,11 +742,11 @@ impl fmt::Debug for Webhooks {
 #[non_exhaustive]
 pub struct WebhookResponse {
     /// The HTTP status.
-    pub status: u16,
+    pub status: StatusCode,
     /// The JSON response body.
     pub body: String,
-    /// The value of the `Allow` header, on a 405.
-    pub allow: Option<&'static str>,
+    /// The method to name in the `Allow` header, on a 405.
+    pub allow: Option<Method>,
     outcome: Outcome,
 }
 
@@ -773,14 +770,32 @@ pub struct WebhookRejection {
     /// Why.
     pub reason: WebhookRejectionReason,
     /// The HTTP status answered: 400, 401 or 413.
-    pub status: u16,
+    pub status: StatusCode,
+}
+
+/// The body of a refused or failed delivery.
+#[derive(Serialize)]
+struct Refusal<'a> {
+    error: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<&'a str>,
+}
+
+/// The body of an accepted delivery.
+#[derive(Serialize)]
+struct Acknowledgement<'a> {
+    ok: bool,
+    kind: &'a str,
+    id: &'a str,
 }
 
 impl WebhookResponse {
-    pub(crate) fn json(status: u16, body: Value) -> Self {
+    fn json(status: StatusCode, body: &impl Serialize) -> Self {
         Self {
             status,
-            body: body.to_string(),
+            body: serde_json::to_string(body).unwrap_or_default(),
             allow: None,
             outcome: Outcome::Unobserved,
         }
@@ -789,27 +804,37 @@ impl WebhookResponse {
     pub(crate) fn rejected(reason: WebhookRejectionReason) -> Self {
         let status = reason.status();
         let outcome = match status {
-            400 | 401 | 413 => Outcome::Rejected(reason),
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::PAYLOAD_TOO_LARGE => {
+                Outcome::Rejected(reason)
+            }
             _ => Outcome::Unobserved,
         };
         Self {
             outcome,
-            ..Self::error(status, reason.as_str())
+            ..Self::refusal(status, reason.as_str(), None, None)
         }
     }
 
-    fn error(status: u16, code: &str) -> Self {
-        Self::json(status, serde_json::json!({ "error": code }))
+    fn refusal(status: StatusCode, error: &str, id: Option<&str>, message: Option<&str>) -> Self {
+        Self::json(status, &Refusal { error, id, message })
     }
 
-    pub(crate) fn failed(status: u16, kind: &str, id: &str) -> Self {
-        Self::json(status, serde_json::json!({ "error": kind, "id": id }))
+    fn error(code: ErrorCode) -> Self {
+        Self::refusal(status_of(code), code.as_str(), None, None)
     }
 
-    pub(crate) fn acknowledged(kind: &str, id: &str) -> Self {
+    pub(crate) fn failed(code: ErrorCode, id: &str) -> Self {
+        Self::refusal(status_of(code), code.as_str(), Some(id), None)
+    }
+
+    pub(crate) fn acknowledged(outcome: WebhookOutcome, id: &str) -> Self {
         Self::json(
-            200,
-            serde_json::json!({ "ok": true, "kind": kind, "id": id }),
+            StatusCode::OK,
+            &Acknowledgement {
+                ok: true,
+                kind: outcome.as_str(),
+                id,
+            },
         )
     }
 
@@ -819,7 +844,7 @@ impl WebhookResponse {
                 id: id.to_owned(),
                 event_type,
             },
-            ..Self::acknowledged("duplicate", id)
+            ..Self::acknowledged(WebhookOutcome::Duplicate, id)
         }
     }
 
@@ -829,45 +854,58 @@ impl WebhookResponse {
 
     pub(crate) fn method_not_allowed() -> Self {
         Self {
-            allow: Some("POST"),
-            ..Self::error(405, "method_not_allowed")
+            allow: Some(Method::POST),
+            ..Self::error(ErrorCode::MethodNotAllowed)
         }
     }
 
     pub(crate) fn handler_failed() -> Self {
-        Self::error(500, "handler_error")
+        Self::error(ErrorCode::HandlerError)
     }
 
-    /// The answer for a delivery body over the limit: 413.
+    /// The answer for a delivery body over the limit: 413
+    /// `payload_too_large`.
+    #[must_use]
     pub fn payload_too_large() -> Self {
-        Self::rejected(WebhookRejectionReason::PayloadTooLarge)
+        Self::rejected(ErrorCode::PayloadTooLarge.into())
+    }
+
+    /// The answer for a delivery body that could not be read: 400
+    /// `raw_body_unavailable`.
+    #[must_use]
+    pub fn raw_body_unavailable() -> Self {
+        Self::error(ErrorCode::RawBodyUnavailable)
     }
 
     pub(crate) fn from_error(error: &Error) -> Self {
-        match error.code() {
-            ErrorCode::EnvironmentMismatch => {
-                Self::rejected(WebhookRejectionReason::EnvironmentMismatch)
-            }
-            code if error.status() == code.status() => {
-                Self::rejected(WebhookRejectionReason::Refused(code))
-            }
-            code => Self::error(error.status(), code.as_str()),
+        let code = error.code();
+        if code.status() == Some(error.status()) {
+            return Self::rejected(code.into());
         }
+        Self::refusal(error.status(), code.as_str(), None, None)
+    }
+}
+
+/// The status of a webhook answer code; every code used here has one.
+fn status_of(code: ErrorCode) -> StatusCode {
+    match code.status() {
+        Some(status) => status,
+        None => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
 pub(crate) fn secret_missing() -> WebhookResponse {
-    WebhookResponse::json(
-        503,
-        serde_json::json!({
-            "error": "webhook_secret_missing",
-            "message": "No webhook signing secret is available for this key. Bind a backend URL or create a webhook endpoint within the key's scope.",
-        }),
+    let code = ErrorCode::WebhookSecretMissing;
+    WebhookResponse::refusal(
+        status_of(code),
+        code.as_str(),
+        None,
+        Some("No webhook signing secret is available for this key. Bind a backend URL or create a webhook endpoint within the key's scope."),
     )
 }
 
 pub(crate) fn secrets_unavailable() -> WebhookResponse {
-    WebhookResponse::error(503, "webhook_secrets_unavailable")
+    WebhookResponse::error(ErrorCode::WebhookSecretsUnavailable)
 }
 
 #[cfg(test)]

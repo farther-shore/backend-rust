@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use farthershore_backend::testing::Platform;
-use farthershore_backend::{Client, IncomingBody, IncomingRequest};
+use farthershore_backend::{Client, IncomingBody, IncomingRequest, Method};
 use http::HeaderMap;
 
 const BODY: &[u8] = br#"{"model":"fast","input":"hello"}"#;
@@ -20,7 +20,7 @@ fn signed(platform: &Platform, count: usize) -> Vec<HeaderMap> {
     (0..count)
         .map(|_| {
             platform
-                .request("POST", TARGET)
+                .request(Method::POST, TARGET)
                 .body(BODY)
                 .member("org_1", "mem_1", &["runs:write"])
                 .sign()
@@ -30,7 +30,7 @@ fn signed(platform: &Platform, count: usize) -> Vec<HeaderMap> {
 
 async fn verify(fs: &Client, headers: &HeaderMap) {
     fs.verify_request(IncomingRequest {
-        method: "POST",
+        method: Method::POST,
         path: "/v1/runs",
         raw_query: "trace=1",
         headers,

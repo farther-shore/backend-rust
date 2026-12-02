@@ -50,9 +50,9 @@ use pin_project_lite::pin_project;
 use crate::integration::{
     body_too_large, body_unreadable, is_platform_header, unverified, ResponseGuard,
 };
-use crate::webhooks::{WebhookResponse, WEBHOOK_PATH};
+use crate::webhooks::WebhookResponse;
 use crate::{body_hash_exempt, Caller, Client, Context, Error, ReportError};
-use crate::{Headers, IncomingBody, IncomingRequest, ResponseLane, MAX_BODY_BYTES};
+use crate::{Headers, IncomingBody, IncomingRequest, ResponseLane, MAX_BODY_BYTES, WEBHOOK_PATH};
 
 const JSON: &str = "application/json; charset=utf-8";
 
@@ -188,7 +188,8 @@ async fn read_bounded(
     }
 }
 
-fn json_response(status: u16, body: String) -> HttpResponse {
+fn json_response(status: http::StatusCode, body: String) -> HttpResponse {
+    let status = status.as_u16();
     HttpResponse::build(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
         .content_type(JSON)
         .body(body)
@@ -197,10 +198,11 @@ fn json_response(status: u16, body: String) -> HttpResponse {
 fn webhook_response(answer: WebhookResponse) -> HttpResponse {
     let mut response = json_response(answer.status, answer.body);
     if let Some(allow) = answer.allow {
-        response.headers_mut().insert(
-            actix_web::http::header::ALLOW,
-            HeaderValue::from_static(allow),
-        );
+        if let Ok(value) = HeaderValue::from_str(allow.as_str()) {
+            response
+                .headers_mut()
+                .insert(actix_web::http::header::ALLOW, value);
+        }
     }
     response
 }
@@ -235,23 +237,22 @@ where
             if uri.path() == WEBHOOK_PATH {
                 let limit = client.webhook_max_body_bytes();
                 let mut payload = request.take_payload();
-                let body = match request.method() == actix_web::http::Method::POST {
-                    false => Bytes::new(),
-                    true => match read_bounded(request.headers(), &mut payload, limit).await {
+                let method = http_method(request.method());
+                let mut body = Bytes::new();
+                if method == http::Method::POST {
+                    body = match read_bounded(request.headers(), &mut payload, limit).await {
                         Ok(Some(body)) => body,
                         Ok(None) => {
                             let answer = webhook_response(WebhookResponse::payload_too_large());
                             return Ok(request.into_response(answer).map_into_right_body());
                         }
                         Err(_) => {
-                            let answer =
-                                json_response(400, r#"{"error":"invalid_body"}"#.to_owned());
+                            let answer = webhook_response(WebhookResponse::raw_body_unavailable());
                             return Ok(request.into_response(answer).map_into_right_body());
                         }
-                    },
-                };
-                let answer =
-                    client.handle_webhook(request.method().as_str(), request.headers(), body);
+                    };
+                }
+                let answer = client.handle_webhook(&method, request.headers(), body);
                 let answer = webhook_response(answer.await);
                 return Ok(request.into_response(answer).map_into_right_body());
             }
@@ -291,7 +292,7 @@ where
 
             let lane = ResponseLane::new();
             let verifying = client.verify_request(IncomingRequest {
-                method: request.method().as_str(),
+                method: http_method(request.method()),
                 path: uri.path(),
                 raw_query: uri.query().unwrap_or_default(),
                 headers: request.headers(),
@@ -376,7 +377,7 @@ impl FromRequest for Caller {
 
 impl ResponseError for Error {
     fn status_code(&self) -> StatusCode {
-        StatusCode::from_u16(self.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+        StatusCode::from_u16(self.status().as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
     }
 
     fn error_response(&self) -> HttpResponse {
@@ -388,8 +389,14 @@ impl ResponseError for Error {
 /// without exposing why.
 impl ResponseError for ReportError {
     fn error_response(&self) -> HttpResponse {
-        json_response(500, r#"{"error":"internal_error"}"#.to_owned())
+        Error::from(self.clone()).error_response()
     }
+}
+
+/// The request method as the `http` crate names it. actix-web 4 builds on an
+/// older `http` crate, whose methods convert by name.
+fn http_method(method: &actix_web::http::Method) -> http::Method {
+    http::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(http::Method::GET)
 }
 
 #[cfg(test)]

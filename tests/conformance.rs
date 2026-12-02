@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use farthershore_backend::testing::{header_usage, Platform};
-use farthershore_backend::{Caller, Client, Context, Error, Usage};
+use farthershore_backend::{Caller, Client, Context, Error, Method, Usage};
 use futures_util::stream;
 use serde_json::{json, Value};
 
@@ -91,7 +91,7 @@ where
         let signing = request["signing"].as_str().unwrap();
 
         let mut signed = platform
-            .request(method, &target)
+            .request(Method::from_bytes(method.as_bytes()).unwrap(), &target)
             .content_type(content_type)
             .body(&body);
         if signing == "valid" || signing == "valid-stream-marker" {
@@ -335,7 +335,7 @@ mod tower_app {
     }
 
     fn refused(error: &Error) -> Response<Body> {
-        json(error.status(), error.body())
+        json(error.status().as_u16(), error.body())
     }
 
     fn streaming(

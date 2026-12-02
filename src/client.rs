@@ -5,11 +5,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
+use http::Method;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
 use crate::context::Context;
-use crate::error::{Error, ErrorCode};
+use crate::error::Error;
 use crate::http_client::{Api, Clock, HttpClient};
 use crate::nonce::{MemoryNonceStore, NonceStore, RefreshLimiter};
 use crate::platform::{ConfigCache, EnvironmentSelector};
@@ -17,14 +18,11 @@ use crate::request::{Extracted, Headers, IncomingRequest};
 use crate::shared::{Shared, Warn};
 use crate::usage::{Deliver, ReportError, Reporter};
 use crate::verify;
+use crate::vocabulary::{ErrorCode, ReplayMode, SECRET_KEY_ENV};
 use crate::webhook_receiver::{self, SecretCache};
 use crate::webhooks::{DeliveryHeaders, WebhookResponse, Webhooks};
 use crate::wire;
 
-/// The environment variable [`Client::from_env`] reads the secret key from.
-pub const SECRET_KEY_ENV: &str = "FS_SECRET_KEY";
-
-const API_URL_ENV: &str = "FS_CORE_URL";
 const DEFAULT_API_URL: &str = "https://core.farthershore.com";
 const STREAM_WARNING: &str = "this route does not declare post-stream billing, so usage reported after the response starts is not recorded; add postStream: true to the route's metering";
 
@@ -49,8 +47,8 @@ pub struct Client {
 }
 
 impl Client {
-    /// A client configured from the environment: the secret key from
-    /// `FS_SECRET_KEY`.
+    /// A client with every option at its default and the secret key from
+    /// the `FS_SECRET_KEY` environment variable ([`SECRET_KEY_ENV`]).
     ///
     /// It makes no network call. The client loads its configuration on the
     /// first request; call [`ready`](Self::ready) at startup to load it
@@ -69,22 +67,23 @@ impl Client {
     /// into a startup error instead of a failure on the first request.
     pub async fn ready(&self) -> Result<(), Error> {
         self.shared.config.current().await?;
-        self.shared.report_health("ready").await;
+        self.shared.report_health(wire::HEALTH_READY).await;
         Ok(())
     }
 
     /// Whether the client has loaded its configuration, and so can verify
     /// requests. Serve it from a readiness endpoint; it makes no network
     /// call.
+    #[must_use]
     pub fn is_ready(&self) -> bool {
         self.shared.config.is_loaded()
     }
 
     /// What the client has loaded and can do, for a health endpoint.
+    #[must_use]
     pub fn health(&self) -> Health {
         let loaded = self.shared.config.loaded();
         Health {
-            secret_key: true,
             configuration: loaded.is_some(),
             verification: loaded.is_some(),
             metering: loaded.is_some_and(|config| config.metering.enabled),
@@ -93,10 +92,12 @@ impl Client {
 
     /// How far replay protection reaches: one process with the default
     /// in-memory store, every replica with a shared [`NonceStore`].
-    pub fn replay_protection(&self) -> ReplayProtection {
-        match self.shared.shared_nonces {
-            true => ReplayProtection::Shared,
-            false => ReplayProtection::SingleInstance,
+    #[must_use]
+    pub fn replay_protection(&self) -> ReplayMode {
+        if self.shared.shared_nonces {
+            ReplayMode::Shared
+        } else {
+            ReplayMode::SingleInstance
         }
     }
 
@@ -113,7 +114,7 @@ impl Client {
             }
             idle.await;
         }
-        self.shared.report_health("stopping").await;
+        self.shared.report_health(wire::HEALTH_STOPPING).await;
     }
 
     /// Refuses, from its headers alone, a request that cannot verify: no
@@ -193,12 +194,12 @@ impl Client {
                 .post_stream_route_ids
                 .as_ref()
                 .is_some_and(|routes| !routes.contains(&verified.route_id));
-            Ok(Context::new(
-                verified,
-                shared,
-                reporter,
-                undeclared.then_some(STREAM_WARNING),
-            ))
+            let warning = if undeclared {
+                Some(STREAM_WARNING)
+            } else {
+                None
+            };
+            Ok(Context::new(verified, shared, reporter, warning))
         }
     }
 
@@ -206,11 +207,15 @@ impl Client {
     /// framework integrations call it; an application never needs to.
     pub fn handle_webhook(
         &self,
-        method: &str,
+        method: &Method,
         headers: &dyn Headers,
         body: Bytes,
     ) -> impl Future<Output = WebhookResponse> + Send + 'static {
-        let delivery = (method == "POST").then(|| DeliveryHeaders::read(headers));
+        let delivery = if method == Method::POST {
+            Some(DeliveryHeaders::read(headers))
+        } else {
+            None
+        };
         let shared = Arc::clone(&self.shared);
         let secrets = Arc::clone(&self.webhook_secrets);
         async move {
@@ -233,6 +238,7 @@ impl Client {
     }
 
     /// The largest webhook body the receiver accepts.
+    #[must_use]
     pub fn webhook_max_body_bytes(&self) -> usize {
         self.shared.webhooks.max_body_bytes
     }
@@ -250,8 +256,6 @@ impl fmt::Debug for Client {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Health {
-    /// A secret key is configured.
-    pub secret_key: bool,
     /// The configuration has been loaded from the platform.
     pub configuration: bool,
     /// Requests can be verified.
@@ -260,26 +264,9 @@ pub struct Health {
     pub metering: bool,
 }
 
-/// How far one-time-use enforcement reaches, from
-/// [`Client::replay_protection`].
-///
-/// A request older than the replay window is refused in every deployment.
-/// Inside the window, remembering request ids stops a captured request from
-/// being used again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ReplayProtection {
-    /// The default in-memory store: a captured request could be replayed
-    /// once against each other replica, within the window.
-    SingleInstance,
-    /// A store passed to
-    /// [`ClientBuilder::nonce_store`]: enforced across every replica that
-    /// shares it.
-    Shared,
-}
-
-impl ReplayProtection {
+impl ReplayMode {
     /// Whether replay is refused across every replica, not just this process.
+    #[must_use]
     pub fn cross_replica(self) -> bool {
         self == Self::Shared
     }
@@ -287,6 +274,7 @@ impl ReplayProtection {
 
 /// Configures a [`Client`]. Create one with [`Client::builder`].
 #[derive(Default)]
+#[must_use]
 pub struct ClientBuilder {
     secret_key: Option<String>,
     api_url: Option<String>,
@@ -301,15 +289,16 @@ pub struct ClientBuilder {
 }
 
 impl ClientBuilder {
-    /// Sets the secret key. The default is the `FS_SECRET_KEY` environment
-    /// variable.
+    /// Sets the secret key. Without it, [`build`](Self::build) reads the
+    /// `FS_SECRET_KEY` environment variable: the only option the SDK ever
+    /// reads from the environment.
     pub fn secret_key(mut self, key: impl Into<String>) -> Self {
         self.secret_key = Some(key.into());
         self
     }
 
-    /// Sets the Farther Shore API base URL. The default is the `FS_CORE_URL`
-    /// environment variable, then the production API.
+    /// Sets the Farther Shore API base URL. The default is the production
+    /// API. It is never read from the environment.
     pub fn api_url(mut self, url: impl Into<String>) -> Self {
         self.api_url = Some(url.into());
         self
@@ -378,8 +367,8 @@ impl ClientBuilder {
     }
 
     /// Builds the client. Fails with `missing_token` when no secret key is
-    /// set and with `invalid_token` when it is not a Farther Shore secret
-    /// key.
+    /// set, with `invalid_token` when it is not a Farther Shore secret key,
+    /// and with `invalid_configuration` for an option it cannot honour.
     pub fn build(self) -> Result<Client, Error> {
         let secret_key = self
             .secret_key
@@ -394,12 +383,14 @@ impl ClientBuilder {
         if !wire::secret_key_is_valid(&secret_key) {
             return Err(Error::new(
                 ErrorCode::InvalidToken,
-                format!("{SECRET_KEY_ENV} must start with fsrt_live_ or fsrt_test_"),
+                format!(
+                    "{SECRET_KEY_ENV} must start with {}",
+                    wire::secret_key_prefixes()
+                ),
             ));
         }
         let api_url = self
             .api_url
-            .or_else(|| std::env::var(API_URL_ENV).ok())
             .filter(|url| !url.is_empty())
             .unwrap_or_else(|| DEFAULT_API_URL.to_owned())
             .trim_end_matches('/')
@@ -422,16 +413,15 @@ impl ClientBuilder {
                         .any(|selector| matches!(selector, EnvironmentSelector::Preview(name) if name.is_empty()))
             })
         {
-            return Err(Error::with_status(
-                ErrorCode::Internal,
-                500,
+            return Err(Error::new(
+                ErrorCode::InvalidConfiguration,
                 "environments must hold at least one selector, and a preview must be named by its slug or id",
             ));
         }
 
         let mut request = serde_json::json!({
             "sdkVersion": crate::VERSION,
-            "sdkLanguage": "rust",
+            "sdkLanguage": wire::SDK_LANGUAGE,
         });
         if let Some(id) = &self.instance_id {
             request["instanceId"] = id.as_str().into();
@@ -485,7 +475,7 @@ fn default_http_client() -> Result<Arc<dyn HttpClient>, Error> {
 #[cfg(not(feature = "reqwest"))]
 fn default_http_client() -> Result<Arc<dyn HttpClient>, Error> {
     Err(Error::new(
-        ErrorCode::JwksUnavailable,
+        ErrorCode::InvalidConfiguration,
         "no HTTP client: enable the `reqwest` feature or pass one to ClientBuilder::http_client",
     ))
 }

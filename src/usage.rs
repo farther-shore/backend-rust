@@ -8,7 +8,9 @@ use http::{HeaderName, HeaderValue};
 use serde::Serialize;
 use tokio::sync::watch;
 
-use crate::error::{Error, ErrorCode};
+use crate::error::Error;
+use crate::names;
+use crate::vocabulary::{ErrorCode, Transport};
 use crate::wire;
 
 const MEASUREMENTS_VERSION: u8 = 1;
@@ -69,7 +71,18 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///     .dim("model", "fast");
 /// # let _ = usage;
 /// ```
+///
+/// Usage that reports only what the request consumed of the business's
+/// usage unit carries no meter:
+///
+/// ```
+/// use farthershore_backend::Usage;
+///
+/// let usage = Usage::default().units_consumed("credits", "7.5");
+/// # let _ = usage;
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use]
 pub struct Usage {
     meter: String,
     values: BTreeMap<String, u64>,
@@ -87,13 +100,6 @@ impl Usage {
         }
     }
 
-    /// What the request consumed of the business's usage unit, as an exact
-    /// decimal string such as `"7.5"`. Use it when the route's cost is
-    /// reported by the backend.
-    pub fn units(unit: impl Into<String>, amount: impl Into<String>) -> Self {
-        Self::default().units_consumed(unit, amount)
-    }
-
     /// Adds an observed measure, such as `("input_tokens", 1200)`.
     pub fn value(mut self, measure: impl Into<String>, quantity: u64) -> Self {
         self.values.insert(measure.into(), quantity);
@@ -107,7 +113,10 @@ impl Usage {
         self
     }
 
-    /// Adds a usage-unit amount alongside a measurement.
+    /// Adds what the request consumed of the business's usage unit, as an
+    /// exact decimal string such as `"7.5"`: alongside a measurement, or on
+    /// its own from `Usage::default()` when the backend reports the route's
+    /// cost.
     pub fn units_consumed(mut self, unit: impl Into<String>, amount: impl Into<String>) -> Self {
         self.units_consumed.insert(unit.into(), amount.into());
         self
@@ -128,17 +137,6 @@ impl IntoIterator for Usage {
     fn into_iter(self) -> Self::IntoIter {
         std::iter::once(self)
     }
-}
-
-/// How a report reached the platform.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Transport {
-    /// The usage rode the response as signed headers, with no network call.
-    ResponseHeaders,
-    /// The usage was delivered with a separate call after the response had
-    /// started.
-    PostStream,
 }
 
 /// A report that was recorded.
@@ -170,7 +168,7 @@ pub enum ReportError {
         /// The platform's own error code, when it refused the delivery.
         platform_code: Option<String>,
         /// The HTTP status the platform answered with, when it answered.
-        status: Option<u16>,
+        status: Option<http::StatusCode>,
     },
 }
 
@@ -207,10 +205,12 @@ impl std::error::Error for ReportError {}
 
 /// Usage that could not be recorded becomes a 500 `internal_error`, so a
 /// handler can use `?` on [`Context::report`](crate::Context::report). The
-/// reason is kept in [`Error::message`] and never sent to the caller.
+/// reason is kept in [`Error::message`] and as the error's source, and is
+/// never sent to the caller.
 impl From<ReportError> for Error {
     fn from(error: ReportError) -> Self {
-        Error::new(ErrorCode::Internal, error.to_string())
+        Error::new(ErrorCode::InternalError, error.to_string())
+            .caused_by(std::sync::Arc::new(error))
     }
 }
 
@@ -474,6 +474,7 @@ impl ResponseLane {
 
     /// Marks the response as started and returns the headers to send with
     /// it. Usage reported afterwards is delivered with a separate call.
+    #[must_use = "the headers carry the usage and must be added to the response"]
     pub fn close(&self) -> Vec<(HeaderName, HeaderValue)> {
         let mut lane = lock(&self.0);
         lane.closed = true;
@@ -516,7 +517,10 @@ impl ResponseLane {
     }
 }
 
-pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// A boxed, sendable future: what [`HttpClient`](crate::HttpClient),
+/// [`NonceStore`](crate::NonceStore) and
+/// [`WebhookStore`](crate::webhooks::WebhookStore) methods return.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub(crate) type Deliver = Box<
     dyn Fn(Vec<Measurement>, Option<Units>) -> BoxFuture<'static, Result<(), ReportError>>
         + Send
@@ -711,9 +715,9 @@ impl Reporter {
         };
         let signature = wire::hmac_base64url(body.as_bytes(), &self.secret_key);
         if !lane.set([
-            (wire::HEADER_METERING, &body),
-            (wire::HEADER_METERING_SIGNATURE, &signature),
-            (wire::HEADER_METERING_TOKEN, &self.secret_key),
+            (names::HEADER_METERING, &body),
+            (names::HEADER_METERING_SIGNATURE, &signature),
+            (names::HEADER_METERING_TOKEN, &self.secret_key),
         ]) {
             return Ok(false);
         }
@@ -781,11 +785,12 @@ impl StreamMeter {
         let measured = (!usage.units_only())
             .then(|| validate_measurement(&usage))
             .transpose()?;
-        let units = match usage.units_consumed.is_empty() {
-            true => None,
-            false => Some(sum_units(
+        let units = if usage.units_consumed.is_empty() {
+            None
+        } else {
+            Some(sum_units(
                 state.units.iter().chain([&usage.units_consumed]),
-            )?),
+            )?)
         };
         if let Some(measured) = measured {
             if state
@@ -1053,12 +1058,12 @@ mod tests {
         reporter
             .report(vec![
                 Usage::meter("tokens").value("out", 4),
-                Usage::units("usd", "0.25"),
+                Usage::default().units_consumed("usd", "0.25"),
             ])
             .await
             .unwrap();
         reporter
-            .report(vec![Usage::units("usd", "0.75")])
+            .report(vec![Usage::default().units_consumed("usd", "0.75")])
             .await
             .unwrap();
         let payload = header(&lane, "x-fs-metering");
@@ -1081,7 +1086,7 @@ mod tests {
             reporter.report(call()).await.unwrap().transport,
             Transport::ResponseHeaders
         );
-        lane.close();
+        let _ = lane.close();
         let after_headers = reporter.report(call()).await.unwrap_err();
         assert!(after_headers
             .to_string()
@@ -1100,7 +1105,7 @@ mod tests {
 
     fn reporter_closed() -> (Arc<Reporter>, Delivered) {
         let lane = ResponseLane::new();
-        lane.close();
+        let _ = lane.close();
         reporter(Some(lane))
     }
 
@@ -1110,7 +1115,7 @@ mod tests {
         let result = reporter
             .report(vec![
                 Usage::meter("calls").value("calls", 2),
-                Usage::units("credits", "1.5"),
+                Usage::default().units_consumed("credits", "1.5"),
             ])
             .await
             .unwrap();
@@ -1162,35 +1167,38 @@ mod tests {
                 ErrorCode::InvalidMeterValue,
             ),
             (
-                vec![Usage::units("__proto__", "1")],
+                vec![Usage::default().units_consumed("__proto__", "1")],
                 ErrorCode::InvalidUnitsConsumed,
             ),
             (
-                vec![Usage::units("bad key", "1")],
+                vec![Usage::default().units_consumed("bad key", "1")],
                 ErrorCode::InvalidUnitsConsumed,
             ),
             (
-                vec![Usage::units("usd", "1.")],
+                vec![Usage::default().units_consumed("usd", "1.")],
                 ErrorCode::InvalidUnitsConsumed,
             ),
             (
-                vec![Usage::units("usd", "01")],
+                vec![Usage::default().units_consumed("usd", "01")],
                 ErrorCode::InvalidUnitsConsumed,
             ),
             (
-                vec![Usage::units("usd", "-1")],
+                vec![Usage::default().units_consumed("usd", "-1")],
                 ErrorCode::InvalidUnitsConsumed,
             ),
             (
-                vec![Usage::units("usd", "1.0000000001")],
+                vec![Usage::default().units_consumed("usd", "1.0000000001")],
                 ErrorCode::InvalidUnitsConsumed,
             ),
             (
-                vec![Usage::units("usd", "1234567890")],
+                vec![Usage::default().units_consumed("usd", "1234567890")],
                 ErrorCode::InvalidUnitsConsumed,
             ),
             (
-                vec![Usage::units("usd", "999999999"), Usage::units("usd", "1")],
+                vec![
+                    Usage::default().units_consumed("usd", "999999999"),
+                    Usage::default().units_consumed("usd", "1"),
+                ],
                 ErrorCode::InvalidUnitsConsumed,
             ),
             (
@@ -1243,8 +1251,12 @@ mod tests {
         meter
             .add(Usage::meter("calls").value("calls", 1).dim("model", "fast"))
             .unwrap();
-        meter.add(Usage::units("credits", "0.5")).unwrap();
-        meter.add(Usage::units("credits", "0.25")).unwrap();
+        meter
+            .add(Usage::default().units_consumed("credits", "0.5"))
+            .unwrap();
+        meter
+            .add(Usage::default().units_consumed("credits", "0.25"))
+            .unwrap();
         assert!(!meter.is_ended());
 
         let first = meter.end().await.unwrap();

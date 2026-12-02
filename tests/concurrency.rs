@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use farthershore_backend::testing::{Platform, PlatformCall};
 use farthershore_backend::{
-    Client, Context, Error, ErrorCode, IncomingBody, IncomingRequest, Usage,
+    Client, Context, Error, ErrorCode, IncomingBody, IncomingRequest, Method, Usage,
 };
 use http::HeaderMap;
 use serde_json::json;
@@ -19,7 +19,7 @@ const TASKS: usize = 64;
 
 async fn verify(fs: &Client, headers: &HeaderMap) -> Result<Context, Error> {
     fs.verify_request(IncomingRequest {
-        method: "GET",
+        method: Method::GET,
         path: "/v1/items",
         raw_query: "",
         headers,
@@ -51,7 +51,10 @@ async fn a_cold_client_under_load_loads_its_configuration_once() {
     let fs = platform.client();
     let handles: Vec<_> = (0..TASKS * 4)
         .map(|_| {
-            let (fs, headers) = (fs.clone(), platform.request("GET", "/v1/items").sign());
+            let (fs, headers) = (
+                fs.clone(),
+                platform.request(Method::GET, "/v1/items").sign(),
+            );
             tokio::spawn(async move { verify(&fs, &headers).await.map(|_| ()) })
         })
         .collect();
@@ -68,7 +71,7 @@ async fn distinct_requests_all_verify_and_a_shared_id_is_accepted_exactly_once()
     let fs = platform.client();
     for round in 0..20 {
         let replayed = platform
-            .request("GET", "/v1/items")
+            .request(Method::GET, "/v1/items")
             .request_id(&format!("req_shared_{round}"))
             .member("org_1", "mem_1", &[])
             .sign();
@@ -86,7 +89,7 @@ async fn distinct_requests_all_verify_and_a_shared_id_is_accepted_exactly_once()
                     }
                     for _ in 0..25 {
                         let own = platform
-                            .request("GET", "/v1/items")
+                            .request(Method::GET, "/v1/items")
                             .member("org_1", "mem_1", &[])
                             .sign();
                         verify(&fs, &own).await.expect("a fresh request verifies");
@@ -127,7 +130,7 @@ async fn requests_keep_verifying_while_the_configuration_refreshes() {
                         "route_test".to_owned()
                     };
                     let headers = platform
-                        .request("GET", "/v1/items")
+                        .request(Method::GET, "/v1/items")
                         .route(&route)
                         .member("org_1", "mem_1", &[])
                         .sign();
@@ -158,7 +161,7 @@ async fn a_cancelled_request_neither_poisons_state_nor_loses_usage() {
             let (fs, platform) = (fs.clone(), platform.clone());
             tokio::spawn(async move {
                 let headers = platform
-                    .request("GET", "/v1/items")
+                    .request(Method::GET, "/v1/items")
                     .member("org_1", "mem_1", &[])
                     .sign();
                 let verified = verify(&fs, &headers).await.unwrap();
@@ -180,7 +183,7 @@ async fn a_cancelled_request_neither_poisons_state_nor_loses_usage() {
     }
     fs.shutdown().await;
     assert_eq!(platform.reports().len(), TASKS);
-    let headers = platform.request("GET", "/v1/items").sign();
+    let headers = platform.request(Method::GET, "/v1/items").sign();
     verify(&fs, &headers)
         .await
         .expect("the client still verifies");

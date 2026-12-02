@@ -7,7 +7,7 @@
 //!
 //! ```
 //! use farthershore_backend::testing::Platform;
-//! use farthershore_backend::{IncomingBody, IncomingRequest};
+//! use farthershore_backend::{IncomingBody, IncomingRequest, Method};
 //!
 //! # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
 //! let platform = Platform::new();
@@ -15,14 +15,14 @@
 //!
 //! let body = br#"{"name":"a"}"#;
 //! let headers = platform
-//!     .request("POST", "/v1/widgets")
+//!     .request(Method::POST, "/v1/widgets")
 //!     .body(body)
 //!     .member("org_1", "mem_1", &["widgets:write"])
 //!     .sign();
 //!
 //! let verified = fs
 //!     .verify_request(IncomingRequest {
-//!         method: "POST",
+//!         method: Method::POST,
 //!         path: "/v1/widgets",
 //!         raw_query: "",
 //!         headers: &headers,
@@ -47,14 +47,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Request, Response};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use serde_json::{json, Value};
 
 use crate::client::ClientBuilder;
 use crate::http_client::{BoxError, HttpClient};
 use crate::usage::{lock, BoxFuture};
-use crate::webhooks::WebhookEventType;
-use crate::{wire, Client};
+use crate::vocabulary::{EnvironmentKind, ErrorCode, SubjectKind, WebhookEventType};
+use crate::{names, wire, Client};
 
 /// A call the SDK makes to the platform, as recorded by
 /// [`Platform::calls`] and failed on purpose by [`Platform::fail_next`].
@@ -73,14 +73,46 @@ pub enum PlatformCall {
     WebhookSecrets,
 }
 
+/// Where the fake platform serves its keys and receives usage.
+const KEYS_PATH: &str = "/.well-known/jwks.json";
+const USAGE_PATH: &str = "/v1/metering/events";
+
+/// The fake platform's own error codes, which are not the SDK's.
+const PLATFORM_UNAVAILABLE: &str = "unavailable";
+const PLATFORM_SIGNATURE_MISMATCH: &str = "signature_mismatch";
+const PLATFORM_INVALID_EVENT: &str = "invalid_metering_event";
+const PLATFORM_ALREADY_BILLED: &str = "post_stream_usage_already_billed";
+const PLATFORM_NOT_FOUND: &str = "not_found";
+
+/// Which environments a secret key serves, as the platform states it.
+fn accepts(production: bool, non_production: Value) -> Value {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Accepts {
+        production: bool,
+        non_production: Value,
+    }
+    serde_json::to_value(Accepts {
+        production,
+        non_production,
+    })
+    .expect("the accepted environments serialize")
+}
+
+/// The production environment's label.
+fn production_label() -> Value {
+    let production = EnvironmentKind::Production.as_str();
+    json!({ "id": null, "slug": production, "name": production, "kind": production, "branch": null })
+}
+
 impl PlatformCall {
     fn path(self) -> &'static str {
         match self {
-            Self::Configuration => "/v1/runtime/bootstrap",
-            Self::Keys => "/.well-known/jwks.json",
-            Self::Usage => "/v1/metering/events",
-            Self::Health => "/v1/runtime/health",
-            Self::WebhookSecrets => "/v1/runtime/webhook-secrets",
+            Self::Configuration => wire::BOOTSTRAP_PATH,
+            Self::Keys => KEYS_PATH,
+            Self::Usage => USAGE_PATH,
+            Self::Health => wire::HEALTH_PATH,
+            Self::WebhookSecrets => wire::WEBHOOK_SECRETS_PATH,
         }
     }
 
@@ -107,6 +139,7 @@ pub const BACKEND_ID: &str = "be_test";
 pub const ROUTE_ID: &str = "route_test";
 
 const API_URL: &str = "http://platform.test";
+const JSON: &str = "application/json";
 const KEY_ID: &str = "backendtest-key";
 const POLICY_VERSION: &str = "pv_1";
 
@@ -139,7 +172,7 @@ struct Inner {
 struct State {
     config: Value,
     reports: Vec<Report>,
-    failures: Vec<(PlatformCall, usize, u16)>,
+    failures: Vec<(PlatformCall, usize, StatusCode)>,
     calls: Vec<PlatformCall>,
     latency: Duration,
     webhook_environments: Option<Vec<Value>>,
@@ -179,23 +212,21 @@ impl Platform {
             "business": { "id": BUSINESS_ID, "slug": "test" },
             "backend": { "id": BACKEND_ID, "slug": "backend", "name": "Backend" },
             "backendIds": [BACKEND_ID],
-            "environments": [
-                { "id": null, "slug": "production", "name": "production", "kind": "production", "branch": null },
-            ],
+            "environments": [production_label()],
             "environment": {
-                "id": null, "kind": "test", "scope": "all",
-                "accepts": { "production": true, "nonProduction": "all" },
+                "id": null, "kind": "test", "scope": names::SCOPE_ALL,
+                "accepts": accepts(true, json!(names::SCOPE_ALL)),
             },
             "verification": {
-                "required": true, "jwksUrl": format!("{API_URL}/.well-known/jwks.json"),
+                "required": true, "jwksUrl": format!("{API_URL}{KEYS_PATH}"),
                 "clockSkewSeconds": 5, "replayWindowSeconds": 300,
             },
             "metering": {
-                "enabled": true, "endpoint": "/v1/metering/events", "credential": SECRET_KEY,
+                "enabled": true, "endpoint": USAGE_PATH, "credential": SECRET_KEY,
                 "allowedMeters": [], "allowedRoutes": [], "perEventMax": 1_000_000_000,
             },
             "transport": { "mode": "direct", "runner": null },
-            "routes": [{ "id": ROUTE_ID, "method": "POST", "path": "/", "backendId": BACKEND_ID }],
+            "routes": [{ "id": ROUTE_ID, "method": Method::POST.as_str(), "path": "/", "backendId": BACKEND_ID }],
             "policyVersion": POLICY_VERSION,
             "lock": { "surfaceHash": "sha256:test", "lockVersion": 1 },
             "refreshAfterSeconds": 3600,
@@ -237,11 +268,11 @@ impl Platform {
     /// Starts signing a request the way the gateway does. `target` is the
     /// path and query exactly as the request will be sent, such as
     /// `"/v1/widgets?limit=10"`.
-    pub fn request(&self, method: &str, target: &str) -> SignedRequest {
+    pub fn request(&self, method: Method, target: &str) -> SignedRequest {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         SignedRequest {
             seed: self.inner.seed,
-            method: method.to_owned(),
+            method,
             path: path.to_owned(),
             query: query.to_owned(),
             content_type: String::new(),
@@ -266,11 +297,11 @@ impl Platform {
 
     /// Makes the next `count` usage deliveries fail with HTTP 503.
     pub fn fail_next_reports(&self, count: usize) {
-        self.fail_next(PlatformCall::Usage, count, 503);
+        self.fail_next(PlatformCall::Usage, count, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// Makes the next `count` calls of this kind fail with HTTP `status`.
-    pub fn fail_next(&self, call: PlatformCall, count: usize, status: u16) {
+    pub fn fail_next(&self, call: PlatformCall, count: usize, status: StatusCode) {
         lock(&self.inner.state).failures.push((call, count, status));
     }
 
@@ -299,7 +330,8 @@ impl Platform {
         self.update_config(|config| {
             if let Some(environments) = config["environments"].as_array_mut() {
                 environments.push(json!({
-                    "id": id, "slug": slug, "name": slug, "kind": "preview", "branch": branch,
+                    "id": id, "slug": slug, "name": slug,
+                    "kind": EnvironmentKind::Preview.as_str(), "branch": branch,
                 }));
             }
         });
@@ -310,8 +342,8 @@ impl Platform {
     /// `all`: production and every preview.
     pub fn serve_production_only(&self) {
         self.update_config(|config| {
-            config["environment"]["scope"] = json!("production");
-            config["environment"]["accepts"] = json!({ "production": true, "nonProduction": [] });
+            config["environment"]["scope"] = json!(names::SCOPE_PRODUCTION);
+            config["environment"]["accepts"] = accepts(true, json!([]));
         });
     }
 
@@ -320,7 +352,7 @@ impl Platform {
     pub fn serve_previews_only(&self, ids: &[&str]) {
         self.update_config(|config| {
             config["environment"]["scope"] = json!("environment");
-            config["environment"]["accepts"] = json!({ "production": false, "nonProduction": ids });
+            config["environment"]["accepts"] = accepts(false, json!(ids));
         });
     }
 
@@ -344,7 +376,7 @@ impl Platform {
             .business_id(BUSINESS_ID)
     }
 
-    fn respond(&self, request: &Request<Bytes>) -> (u16, Value) {
+    fn respond(&self, request: &Request<Bytes>) -> (StatusCode, Value) {
         let path = request.uri().path().to_owned();
         let call = PlatformCall::of(&path);
         let mut state = lock(&self.inner.state);
@@ -355,29 +387,38 @@ impl Platform {
             .find(|(failing, count, _)| Some(*failing) == call && *count > 0)
         {
             failure.1 -= 1;
-            return (failure.2, json!({ "error": { "code": "unavailable" } }));
+            return (
+                failure.2,
+                json!({ "error": { "code": PLATFORM_UNAVAILABLE } }),
+            );
         }
         let authorized = request
             .headers()
             .get(http::header::AUTHORIZATION)
             .is_some_and(|value| value.as_bytes() == format!("Bearer {SECRET_KEY}").as_bytes());
-        if !authorized && path != "/.well-known/jwks.json" {
+        let Some(call) = call else {
             return (
-                401,
-                json!({ "error": { "code": "invalid_token", "message": "unknown secret key" } }),
+                StatusCode::NOT_FOUND,
+                json!({ "error": { "code": PLATFORM_NOT_FOUND } }),
+            );
+        };
+        if !authorized && call != PlatformCall::Keys {
+            return (
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": { "code": ErrorCode::InvalidToken.as_str(), "message": "unknown secret key" } }),
             );
         }
-        match path.as_str() {
-            "/v1/runtime/bootstrap" => (200, state.config.clone()),
-            "/.well-known/jwks.json" => (
-                200,
+        match call {
+            PlatformCall::Configuration => (StatusCode::OK, state.config.clone()),
+            PlatformCall::Keys => (
+                StatusCode::OK,
                 json!({ "keys": [{
                     "kty": "OKP", "crv": "Ed25519", "kid": KEY_ID,
                     "x": wire::public_key_base64url(&self.inner.seed),
                 }] }),
             ),
-            "/v1/runtime/health" => (200, json!({ "ok": true })),
-            "/v1/runtime/webhook-secrets" => {
+            PlatformCall::Health => (StatusCode::OK, json!({ "ok": true })),
+            PlatformCall::WebhookSecrets => {
                 // Like the platform, the endpoint covers every environment
                 // the business has.
                 let environments = state.webhook_environments.clone().unwrap_or_else(|| {
@@ -387,25 +428,28 @@ impl Platform {
                         .unwrap_or_default()
                 });
                 (
-                    200,
+                    StatusCode::OK,
                     json!({
-                        "secrets": [{ "secret": self.inner.webhook_secret, "scope": "all", "environmentIds": environments }],
+                        "secrets": [{ "secret": self.inner.webhook_secret, "scope": names::SCOPE_ALL, "environmentIds": environments }],
                         "refreshAfterSeconds": 300,
                     }),
                 )
             }
-            "/v1/metering/events" => {
+            PlatformCall::Usage => {
                 let body = request.body();
                 let signature = request
                     .headers()
-                    .get(wire::HEADER_METERING_SIGNATURE)
+                    .get(names::HEADER_METERING_SIGNATURE)
                     .and_then(|value| value.to_str().ok());
                 if signature != Some(wire::hmac_base64url(body, SECRET_KEY).as_str()) {
-                    return (401, json!({ "error": { "code": "signature_mismatch" } }));
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        json!({ "error": { "code": PLATFORM_SIGNATURE_MISMATCH } }),
+                    );
                 }
                 let invalid = (
-                    400,
-                    json!({ "error": { "code": "invalid_metering_event" } }),
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": { "code": PLATFORM_INVALID_EVENT } }),
                 );
                 let Ok(event) = serde_json::from_slice::<Value>(body) else {
                     return invalid;
@@ -426,13 +470,13 @@ impl Platform {
                     .iter()
                     .find(|(request_id, _)| event["requestId"] == request_id.as_str())
                 {
-                    return match first.1 == nonce {
-                        true => (202, json!({ "ok": true })),
-                        false => (
-                            422,
-                            json!({ "error": { "code": "post_stream_usage_already_billed" } }),
-                        ),
-                    };
+                    if first.1 == nonce {
+                        return (StatusCode::ACCEPTED, json!({ "ok": true }));
+                    }
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        json!({ "error": { "code": PLATFORM_ALREADY_BILLED } }),
+                    );
                 }
                 state.nonces.push((
                     event["requestId"].as_str().unwrap_or_default().to_owned(),
@@ -448,9 +492,8 @@ impl Platform {
                     units_consumed: serde_json::from_value(event["unitsConsumed"].clone())
                         .unwrap_or_default(),
                 });
-                (202, json!({ "ok": true }))
+                (StatusCode::ACCEPTED, json!({ "ok": true }))
             }
-            _ => (404, json!({ "error": { "code": "not_found" } })),
         }
     }
 }
@@ -479,7 +522,7 @@ impl HttpClient for Platform {
             }
             Ok(Response::builder()
                 .status(status)
-                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::CONTENT_TYPE, JSON)
                 .body(Bytes::from(body.to_string()))?)
         })
     }
@@ -490,9 +533,9 @@ impl HttpClient for Platform {
 /// its signature does not match.
 pub fn header_usage(headers: &HeaderMap) -> Option<BTreeMap<String, BTreeMap<String, u64>>> {
     let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-    let payload = text(wire::HEADER_METERING)?;
-    if text(wire::HEADER_METERING_TOKEN)? != SECRET_KEY
-        || text(wire::HEADER_METERING_SIGNATURE)?
+    let payload = text(names::HEADER_METERING)?;
+    if text(names::HEADER_METERING_TOKEN)? != SECRET_KEY
+        || text(names::HEADER_METERING_SIGNATURE)?
             != wire::hmac_base64url(payload.as_bytes(), SECRET_KEY)
     {
         return None;
@@ -504,9 +547,10 @@ pub fn header_usage(headers: &HeaderMap) -> Option<BTreeMap<String, BTreeMap<Str
 /// with [`sign`](Self::sign). With no [`member`](Self::member) or
 /// [`service`](Self::service) the request carries no caller.
 #[derive(Clone, Debug)]
+#[must_use]
 pub struct SignedRequest {
     seed: [u8; 32],
-    method: String,
+    method: Method,
     path: String,
     query: String,
     content_type: String,
@@ -540,7 +584,7 @@ impl SignedRequest {
     /// Signs as a member of a customer organization, holding the given
     /// permissions.
     pub fn member(self, org_id: &str, member_id: &str, permissions: &[&str]) -> Self {
-        self.caller(org_id, member_id, "member", permissions)
+        self.caller(org_id, member_id, SubjectKind::Member, permissions)
     }
 
     /// Signs as a service account of a customer organization, holding the
@@ -552,14 +596,26 @@ impl SignedRequest {
         key_id: &str,
         permissions: &[&str],
     ) -> Self {
-        let mut signed = self.caller(org_id, service_account_id, "service", permissions);
+        let mut signed = self.caller(
+            org_id,
+            service_account_id,
+            SubjectKind::Service,
+            permissions,
+        );
         if let Some(claims) = &mut signed.claims {
             claims["client_id"] = key_id.into();
         }
         signed
     }
 
-    fn caller(mut self, org_id: &str, subject: &str, kind: &str, permissions: &[&str]) -> Self {
+    fn caller(
+        mut self,
+        org_id: &str,
+        subject: &str,
+        kind: SubjectKind,
+        permissions: &[&str],
+    ) -> Self {
+        let kind = kind.as_str();
         self.claims = Some(json!({
             "cv": 2, "sub": subject, "org": org_id, "businessId": BUSINESS_ID,
             "compiledPlanId": "plan_test", "subscriptionId": "sub_test", "subscriberId": org_id,
@@ -637,14 +693,7 @@ impl SignedRequest {
     /// verification. Add them to the request you send.
     pub fn sign(self) -> HeaderMap {
         let body = self.signed_body.as_deref().unwrap_or(&self.body);
-        let body_hash =
-            if wire::body_hash_exempt(&self.content_type) || body.len() > wire::MAX_BODY_BYTES {
-                wire::STREAMING_BODY_HASH.to_owned()
-            } else if body.is_empty() {
-                wire::EMPTY_BODY_SHA256.to_owned()
-            } else {
-                wire::sha256_hex(body)
-            };
+        let body_hash = signed_body_hash(&self.content_type, body);
         let context = self
             .claims
             .as_ref()
@@ -659,7 +708,7 @@ impl SignedRequest {
         let environment = self.environment_id.clone().unwrap_or_default();
         let signature = wire::sign(
             &wire::canonical_string(&wire::SigningInput {
-                method: &self.method,
+                method: self.method.as_str(),
                 path: &self.path,
                 query: &self.query,
                 body_hash: &body_hash,
@@ -680,21 +729,32 @@ impl SignedRequest {
                 HeaderValue::from_str(value).expect("signed header values are visible ASCII");
             headers.insert(HeaderName::from_static(name), value);
         };
-        set(wire::HEADER_SIGNATURE, &signature);
-        set(wire::HEADER_KEY_ID, &self.key_id);
-        set(wire::HEADER_REQUEST_ID, &self.request_id);
-        set(wire::HEADER_TIMESTAMP, &timestamp.to_string());
-        set(wire::HEADER_BUSINESS_ID, &self.business_id);
-        set(wire::HEADER_BACKEND_ID, &self.backend_id);
-        set(wire::HEADER_ROUTE_ID, &self.route_id);
-        set(wire::HEADER_POLICY_VERSION, &self.policy_version);
-        set(wire::HEADER_BODY_HASH, &body_hash);
-        set(wire::HEADER_ENVIRONMENT_ID, &environment);
+        set(names::HEADER_SIGNATURE, &signature);
+        set(names::HEADER_KEY_ID, &self.key_id);
+        set(names::HEADER_REQUEST_ID, &self.request_id);
+        set(names::HEADER_TIMESTAMP, &timestamp.to_string());
+        set(names::HEADER_BUSINESS_ID, &self.business_id);
+        set(names::HEADER_BACKEND_ID, &self.backend_id);
+        set(names::HEADER_ROUTE_ID, &self.route_id);
+        set(names::HEADER_POLICY_VERSION, &self.policy_version);
+        set(names::HEADER_BODY_HASH, &body_hash);
+        set(names::HEADER_ENVIRONMENT_ID, &environment);
         if !context.is_empty() {
-            set(wire::HEADER_CONTEXT, &context);
+            set(names::HEADER_CONTEXT, &context);
         }
         headers
     }
+}
+
+/// The body hash the gateway signs for a body of this content type.
+fn signed_body_hash(content_type: &str, body: &[u8]) -> String {
+    if wire::body_hash_exempt(content_type) || body.len() > wire::MAX_BODY_BYTES {
+        return wire::STREAMING_BODY_HASH.to_owned();
+    }
+    if body.is_empty() {
+        return wire::EMPTY_BODY_SHA256.to_owned();
+    }
+    wire::sha256_hex(body)
 }
 
 /// Starts a webhook delivery to sign the way the platform does, so you can
@@ -717,7 +777,7 @@ impl SignedRequest {
 ///     .secret(secret)
 ///     .sign();
 /// let response = receiver.handle(&delivery.headers, Bytes::from(delivery.body)).await;
-/// assert_eq!(response.status, 200);
+/// assert_eq!(response.status, farthershore_backend::StatusCode::OK);
 /// # });
 /// ```
 pub fn webhook(event_type: WebhookEventType, data: Value) -> WebhookBuilder {
@@ -727,9 +787,7 @@ pub fn webhook(event_type: WebhookEventType, data: Value) -> WebhookBuilder {
         data,
         id: format!("test_{}", hex(&random::<12>())),
         business_id: BUSINESS_ID.to_owned(),
-        environment: json!({
-            "id": null, "slug": "production", "name": "production", "kind": "production", "branch": null,
-        }),
+        environment: production_label(),
         created_at: None,
         timestamp: None,
     }
@@ -738,6 +796,7 @@ pub fn webhook(event_type: WebhookEventType, data: Value) -> WebhookBuilder {
 /// A webhook delivery being signed. Create one with [`webhook`] or
 /// [`Platform::webhook`].
 #[derive(Clone, Debug)]
+#[must_use]
 pub struct WebhookBuilder {
     secrets: Vec<String>,
     event_type: String,
@@ -773,7 +832,8 @@ impl WebhookBuilder {
     /// production.
     pub fn preview(mut self, id: &str, slug: &str, branch: &str) -> Self {
         self.environment = json!({
-            "id": id, "slug": slug, "name": slug, "kind": "preview", "branch": branch,
+            "id": id, "slug": slug, "name": slug,
+            "kind": EnvironmentKind::Preview.as_str(), "branch": branch,
         });
         self
     }
@@ -819,14 +879,26 @@ impl WebhookBuilder {
             crate::webhooks::signature_header(&secrets, &self.id, timestamp, body.as_bytes());
         let mut headers = HeaderMap::new();
         for (name, value) in [
-            ("content-type", "application/json".to_owned()),
-            ("webhook-id", self.id.clone()),
-            ("webhook-timestamp", timestamp.to_string()),
-            ("webhook-signature", signature),
-            ("x-fs-webhook-event", self.event_type.clone()),
+            (http::header::CONTENT_TYPE, JSON.to_owned()),
+            (
+                HeaderName::from_static(names::HEADER_WEBHOOK_ID),
+                self.id.clone(),
+            ),
+            (
+                HeaderName::from_static(names::HEADER_WEBHOOK_TIMESTAMP),
+                timestamp.to_string(),
+            ),
+            (
+                HeaderName::from_static(names::HEADER_WEBHOOK_SIGNATURE),
+                signature,
+            ),
+            (
+                HeaderName::from_static(names::HEADER_WEBHOOK_EVENT),
+                self.event_type.clone(),
+            ),
         ] {
             if let Ok(value) = HeaderValue::from_str(&value) {
-                headers.insert(HeaderName::from_static(name), value);
+                headers.insert(name, value);
             }
         }
         SignedWebhook {

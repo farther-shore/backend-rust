@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use serde_json::{json, Value};
 
 use crate::http_client::{BoxError, Clock};
@@ -26,7 +26,7 @@ const HEALTH: PlatformCall = PlatformCall::Health;
 async fn check(
     fs: &Client,
     headers: &HeaderMap,
-    method: &str,
+    method: Method,
     target: &str,
     body: &[u8],
 ) -> Result<Context, Error> {
@@ -36,7 +36,7 @@ async fn check(
 async fn check_with(
     fs: &Client,
     headers: &HeaderMap,
-    method: &str,
+    method: Method,
     target: &str,
     body: IncomingBody<'_>,
     response: Option<ResponseLane>,
@@ -55,7 +55,7 @@ async fn check_with(
 
 fn refusal(result: Result<Context, Error>) -> (ErrorCode, u16) {
     let error = result.expect_err("the request must be refused");
-    (error.code(), error.status())
+    (error.code(), error.status().as_u16())
 }
 
 fn calls(platform: &Platform, call: PlatformCall) -> usize {
@@ -66,7 +66,7 @@ fn calls(platform: &Platform, call: PlatformCall) -> usize {
         .count()
 }
 
-fn member(platform: &Platform, method: &str, target: &str) -> testing::SignedRequest {
+fn member(platform: &Platform, method: Method, target: &str) -> testing::SignedRequest {
     platform
         .request(method, target)
         .member("org_1", "mem_1", &["widgets:read"])
@@ -105,13 +105,22 @@ async fn a_signed_request_verifies_and_exposes_the_caller() {
     let fs = platform.client();
     let body = br#"{"q":1}"#;
     let headers = platform
-        .request("post", "/v1/widgets?x=1&y=%20two")
+        .request(
+            Method::from_bytes(b"post").unwrap(),
+            "/v1/widgets?x=1&y=%20two",
+        )
         .body(body)
         .member("org_1", "mem_1", &["widgets:read"])
         .sign();
-    let verified = check(&fs, &headers, "post", "/v1/widgets?x=1&y=%20two", body)
-        .await
-        .unwrap();
+    let verified = check(
+        &fs,
+        &headers,
+        Method::from_bytes(b"post").unwrap(),
+        "/v1/widgets?x=1&y=%20two",
+        body,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(verified.business_id(), BUSINESS_ID);
     assert_eq!(verified.route_id(), ROUTE_ID);
@@ -138,14 +147,14 @@ async fn a_signed_request_verifies_and_exposes_the_caller() {
     );
     let denied = verified.require_permission("widgets:write").unwrap_err();
     assert_eq!(
-        (denied.code(), denied.status()),
+        (denied.code(), denied.status().as_u16()),
         (ErrorCode::PermissionDenied, 403)
     );
     assert_eq!(denied.required_permission(), Some("widgets:write"));
     assert_eq!(denied.body(), r#"{"error":"permission_denied"}"#);
     let service = verified.require_service().unwrap_err();
     assert_eq!(
-        (service.code(), service.status()),
+        (service.code(), service.status().as_u16()),
         (ErrorCode::ServiceSubjectRequired, 403)
     );
     assert!(Caller::try_from(verified).is_ok());
@@ -156,8 +165,8 @@ async fn verification_makes_no_network_call_once_warm() {
     let platform = Platform::new();
     let fs = platform.client();
     for _ in 0..3 {
-        let headers = member(&platform, "GET", "/v1/widgets").sign();
-        check(&fs, &headers, "GET", "/v1/widgets", b"")
+        let headers = member(&platform, Method::GET, "/v1/widgets").sign();
+        check(&fs, &headers, Method::GET, "/v1/widgets", b"")
             .await
             .unwrap();
     }
@@ -168,8 +177,8 @@ async fn verification_makes_no_network_call_once_warm() {
 async fn a_request_with_no_caller_verifies_but_holds_nothing() {
     let platform = Platform::new();
     let fs = platform.client();
-    let headers = platform.request("GET", "/v1/widgets").sign();
-    let verified = check(&fs, &headers, "GET", "/v1/widgets", b"")
+    let headers = platform.request(Method::GET, "/v1/widgets").sign();
+    let verified = check(&fs, &headers, Method::GET, "/v1/widgets", b"")
         .await
         .unwrap();
     assert!(verified.principal().is_none());
@@ -178,12 +187,12 @@ async fn a_request_with_no_caller_verifies_but_holds_nothing() {
     assert_eq!(verified.credential_kind(), None);
     let required = verified.require_principal().unwrap_err();
     assert_eq!(
-        (required.code(), required.status()),
+        (required.code(), required.status().as_u16()),
         (ErrorCode::PrincipalRequired, 401)
     );
     let member = verified.require_member().unwrap_err();
     assert_eq!(
-        (member.code(), member.status()),
+        (member.code(), member.status().as_u16()),
         (ErrorCode::MemberSubjectRequired, 403)
     );
     assert_eq!(
@@ -207,9 +216,9 @@ async fn permissions_fail_closed_and_honour_business_defaults() {
         claims
     };
     let verify = |claims: Value| {
-        let headers = platform.request("GET", "/").claims(claims).sign();
+        let headers = platform.request(Method::GET, "/").claims(claims).sign();
         let fs = fs.clone();
-        async move { check(&fs, &headers, "GET", "/", b"").await.unwrap() }
+        async move { check(&fs, &headers, Method::GET, "/", b"").await.unwrap() }
     };
 
     let by_default = verify(claims(json!({
@@ -246,23 +255,23 @@ async fn a_request_that_cannot_verify_never_reaches_the_platform() {
         fs.preflight(&junk).unwrap_err().code(),
         ErrorCode::MalformedSignature
     );
-    let result = check(&fs, &junk, "POST", "/v1/widgets", b"{}").await;
+    let result = check(&fs, &junk, Method::POST, "/v1/widgets", b"{}").await;
     assert_eq!(refusal(result).0, ErrorCode::MalformedSignature);
 
     let old = SystemTime::now() - Duration::from_secs(3600);
-    let expired = member(&platform, "GET", "/v1/widgets").at(old).sign();
+    let expired = member(&platform, Method::GET, "/v1/widgets").at(old).sign();
     assert_eq!(
         fs.preflight(&expired).unwrap_err().code(),
         ErrorCode::ExpiredSignature
     );
-    let result = check(&fs, &expired, "GET", "/v1/widgets", b"").await;
+    let result = check(&fs, &expired, Method::GET, "/v1/widgets", b"").await;
     assert_eq!(refusal(result).0, ErrorCode::ExpiredSignature);
 
     assert!(
         platform.calls().is_empty(),
         "a request that cannot verify reached the platform"
     );
-    let signed = member(&platform, "GET", "/v1/widgets").sign();
+    let signed = member(&platform, Method::GET, "/v1/widgets").sign();
     assert!(fs.preflight(&signed).is_ok());
     assert!(platform.calls().is_empty(), "the preflight made a call");
 }
@@ -271,7 +280,7 @@ async fn a_request_that_cannot_verify_never_reaches_the_platform() {
 async fn an_unsigned_request_is_refused_without_a_key_lookup() {
     let platform = Platform::new();
     let fs = platform.client();
-    let result = check(&fs, &HeaderMap::new(), "GET", "/v1/widgets", b"").await;
+    let result = check(&fs, &HeaderMap::new(), Method::GET, "/v1/widgets", b"").await;
     assert_eq!(refusal(result), (ErrorCode::MissingSignature, 401));
     assert!(
         platform.calls().is_empty(),
@@ -294,9 +303,9 @@ async fn a_missing_or_malformed_platform_header_is_refused() {
         "x-fs-policy-version",
         "x-fs-body-hash",
     ] {
-        let mut headers = member(&platform, "GET", "/").sign();
+        let mut headers = member(&platform, Method::GET, "/").sign();
         headers.remove(name);
-        let result = check(&fs, &headers, "GET", "/", b"").await;
+        let result = check(&fs, &headers, Method::GET, "/", b"").await;
         assert_eq!(
             refusal(result),
             (ErrorCode::MalformedSignature, 401),
@@ -307,18 +316,18 @@ async fn a_missing_or_malformed_platform_header_is_refused() {
         ("x-fs-timestamp", "soon"),
         ("x-fs-signature", "not base64!"),
     ] {
-        let mut headers = member(&platform, "GET", "/").sign();
+        let mut headers = member(&platform, Method::GET, "/").sign();
         headers.insert(name, HeaderValue::from_static(value));
-        let result = check(&fs, &headers, "GET", "/", b"").await;
+        let result = check(&fs, &headers, Method::GET, "/", b"").await;
         assert_eq!(
             refusal(result),
             (ErrorCode::MalformedSignature, 401),
             "{name}"
         );
     }
-    let mut headers = member(&platform, "GET", "/").sign();
+    let mut headers = member(&platform, Method::GET, "/").sign();
     headers.insert("x-fs-signature", HeaderValue::from_static(""));
-    let result = check(&fs, &headers, "GET", "/", b"").await;
+    let result = check(&fs, &headers, Method::GET, "/", b"").await;
     assert_eq!(refusal(result), (ErrorCode::MissingSignature, 401));
 }
 
@@ -342,8 +351,8 @@ async fn a_request_outside_the_replay_window_is_refused() {
         ),
     ];
     for (at, expected) in cases {
-        let headers = member(&platform, "GET", "/").at(at).sign();
-        let result = check(&fs, &headers, "GET", "/", b"").await;
+        let headers = member(&platform, Method::GET, "/").at(at).sign();
+        let result = check(&fs, &headers, Method::GET, "/", b"").await;
         assert_eq!(result.err().map(|error| error.code()), expected, "{at:?}");
     }
 }
@@ -370,8 +379,8 @@ async fn the_replay_window_and_skew_allowance_are_exact() {
         } else {
             clock.now() + offset
         };
-        let headers = member(&platform, "GET", "/").at(at).sign();
-        let result = check(&fs, &headers, "GET", "/", b"").await;
+        let headers = member(&platform, Method::GET, "/").at(at).sign();
+        let result = check(&fs, &headers, Method::GET, "/", b"").await;
         assert_eq!(
             result.err().map(|error| error.code()),
             expected,
@@ -386,23 +395,30 @@ async fn the_signature_binds_the_exact_request() {
     let fs = platform.client();
     let body = br#"{"q":1}"#;
     let sign = || {
-        member(&platform, "POST", "/v1/a%20b?x=1&y=2")
+        member(&platform, Method::POST, "/v1/a%20b?x=1&y=2")
             .body(body)
             .sign()
     };
 
-    let result = check(&fs, &sign(), "POST", "/v1/a%20b?x=1&y=2", br#"{"q":2}"#).await;
+    let result = check(
+        &fs,
+        &sign(),
+        Method::POST,
+        "/v1/a%20b?x=1&y=2",
+        br#"{"q":2}"#,
+    )
+    .await;
     assert_eq!(refusal(result), (ErrorCode::BodyHashMismatch, 401));
 
     let tampered = [
-        ("PUT", "/v1/a%20b?x=1&y=2"),
-        ("POST", "/v1/a b?x=1&y=2"),
-        ("POST", "/v1/a%20b?y=2&x=1"),
-        ("POST", "/v1/a%20b"),
-        ("POST", "/v1/other?x=1&y=2"),
+        (Method::PUT, "/v1/a%20b?x=1&y=2"),
+        (Method::POST, "/v1/a b?x=1&y=2"),
+        (Method::POST, "/v1/a%20b?y=2&x=1"),
+        (Method::POST, "/v1/a%20b"),
+        (Method::POST, "/v1/other?x=1&y=2"),
     ];
     for (method, target) in tampered {
-        let result = check(&fs, &sign(), method, target, body).await;
+        let result = check(&fs, &sign(), method.clone(), target, body).await;
         assert_eq!(
             refusal(result),
             (ErrorCode::BadSignature, 401),
@@ -419,23 +435,23 @@ async fn the_signature_binds_the_exact_request() {
     ] {
         let mut headers = sign();
         headers.insert(name, HeaderValue::from_static("changed"));
-        let result = check(&fs, &headers, "POST", "/v1/a%20b?x=1&y=2", body).await;
+        let result = check(&fs, &headers, Method::POST, "/v1/a%20b?x=1&y=2", body).await;
         assert_eq!(refusal(result), (ErrorCode::BadSignature, 401), "{name}");
     }
 
     let mut headers = sign();
     headers.insert("x-fs-signature", HeaderValue::from_static("AAAA"));
-    let result = check(&fs, &headers, "POST", "/v1/a%20b?x=1&y=2", body).await;
+    let result = check(&fs, &headers, Method::POST, "/v1/a%20b?x=1&y=2", body).await;
     assert_eq!(refusal(result), (ErrorCode::BadSignature, 401));
 
     let other_platform = Platform::new();
-    let forged = member(&other_platform, "POST", "/v1/a%20b?x=1&y=2")
+    let forged = member(&other_platform, Method::POST, "/v1/a%20b?x=1&y=2")
         .body(body)
         .sign();
-    let result = check(&fs, &forged, "POST", "/v1/a%20b?x=1&y=2", body).await;
+    let result = check(&fs, &forged, Method::POST, "/v1/a%20b?x=1&y=2", body).await;
     assert_eq!(refusal(result), (ErrorCode::BadSignature, 401));
 
-    check(&fs, &sign(), "POST", "/v1/a%20b?x=1&y=2", body)
+    check(&fs, &sign(), Method::POST, "/v1/a%20b?x=1&y=2", body)
         .await
         .unwrap();
 }
@@ -445,12 +461,14 @@ async fn a_body_over_the_ceiling_is_refused() {
     let platform = Platform::new();
     let fs = platform.client();
     let at_limit = vec![b'a'; MAX_BODY_BYTES];
-    let headers = member(&platform, "POST", "/").body(&at_limit).sign();
-    check(&fs, &headers, "POST", "/", &at_limit).await.unwrap();
+    let headers = member(&platform, Method::POST, "/").body(&at_limit).sign();
+    check(&fs, &headers, Method::POST, "/", &at_limit)
+        .await
+        .unwrap();
 
     let over = vec![b'a'; MAX_BODY_BYTES + 1];
-    let headers = member(&platform, "POST", "/").body(&over).sign();
-    let result = check(&fs, &headers, "POST", "/", &over).await;
+    let headers = member(&platform, Method::POST, "/").body(&over).sign();
+    let result = check(&fs, &headers, Method::POST, "/", &over).await;
     assert_eq!(refusal(result), (ErrorCode::BodyTooLarge, 413));
 }
 
@@ -458,17 +476,34 @@ async fn a_body_over_the_ceiling_is_refused() {
 async fn an_exempt_body_is_verified_by_its_marker() {
     let platform = Platform::new();
     let fs = platform.client();
-    let headers = member(&platform, "POST", "/upload")
+    let headers = member(&platform, Method::POST, "/upload")
         .content_type("multipart/form-data; boundary=x")
         .body(b"ignored")
         .sign();
-    let verified = check_with(&fs, &headers, "POST", "/upload", IncomingBody::Exempt, None)
-        .await
-        .unwrap();
+    let verified = check_with(
+        &fs,
+        &headers,
+        Method::POST,
+        "/upload",
+        IncomingBody::Exempt,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(verified.body_hash(), "STREAM");
 
-    let hashed = member(&platform, "POST", "/upload").body(b"12345").sign();
-    let result = check_with(&fs, &hashed, "POST", "/upload", IncomingBody::Exempt, None).await;
+    let hashed = member(&platform, Method::POST, "/upload")
+        .body(b"12345")
+        .sign();
+    let result = check_with(
+        &fs,
+        &hashed,
+        Method::POST,
+        "/upload",
+        IncomingBody::Exempt,
+        None,
+    )
+    .await;
     assert_eq!(refusal(result), (ErrorCode::BodyHashMismatch, 401));
 }
 
@@ -476,13 +511,171 @@ async fn an_exempt_body_is_verified_by_its_marker() {
 async fn a_request_for_another_business_or_backend_is_refused() {
     let platform = Platform::new();
     let fs = platform.client();
-    let other_business = member(&platform, "GET", "/").business("biz_other").sign();
-    let result = check(&fs, &other_business, "GET", "/", b"").await;
+    let other_business = member(&platform, Method::GET, "/")
+        .business("biz_other")
+        .sign();
+    let result = check(&fs, &other_business, Method::GET, "/", b"").await;
     assert_eq!(refusal(result), (ErrorCode::RouteMismatch, 401));
-    let other_backend = member(&platform, "GET", "/").backend("be_other").sign();
-    let result = check(&fs, &other_backend, "GET", "/", b"").await;
-    assert_eq!(refusal(result), (ErrorCode::RouteMismatch, 401));
+    // The business is checked before the signature, against what is cached.
     assert_eq!(calls(&platform, JWKS), 0);
+    // An unknown backend id may be one Core added since startup, so it is
+    // checked only after the signature verified, with one refresh.
+    let other_backend = member(&platform, Method::GET, "/")
+        .backend("be_other")
+        .sign();
+    let result = check(&fs, &other_backend, Method::GET, "/", b"").await;
+    assert_eq!(refusal(result), (ErrorCode::RouteMismatch, 401));
+}
+
+// A key's backend ids can grow while the process runs (a new preview
+// deployment bound to the same origin). The gateway signs requests for the
+// new id at once, so an unknown id triggers one rate-limited refresh, and
+// only after the signature has verified.
+#[tokio::test]
+async fn a_backend_added_after_startup_is_accepted_after_one_refresh() {
+    let platform = Platform::new();
+    let fs = platform.client();
+    check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls(&platform, BOOTSTRAP), 1);
+    platform.update_config(|config| {
+        config["backendIds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("be_preview"));
+    });
+    let headers = member(&platform, Method::GET, "/")
+        .backend("be_preview")
+        .sign();
+    let verified = check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
+    assert_eq!(verified.backend_id(), "be_preview");
+    assert_eq!(calls(&platform, BOOTSTRAP), 2);
+}
+
+#[tokio::test]
+async fn an_unknown_backend_with_a_bad_signature_never_refreshes() {
+    let platform = Platform::new();
+    let fs = platform.client();
+    check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
+    platform.update_config(|config| {
+        config["backendIds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("be_preview"));
+    });
+    let mut headers = member(&platform, Method::GET, "/")
+        .backend("be_preview")
+        .sign();
+    headers.insert("x-fs-request-id", "req_tampered".parse().unwrap());
+    let result = check(&fs, &headers, Method::GET, "/", b"").await;
+    assert_eq!(refusal(result), (ErrorCode::BadSignature, 401));
+    assert_eq!(calls(&platform, BOOTSTRAP), 1);
+}
+
+#[tokio::test]
+async fn unknown_backend_refreshes_are_rate_limited() {
+    let platform = Platform::new();
+    let fs = platform.client();
+    check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
+    for _ in 0..20 {
+        let headers = member(&platform, Method::GET, "/")
+            .backend("be_flood")
+            .sign();
+        let result = check(&fs, &headers, Method::GET, "/", b"").await;
+        assert_eq!(refusal(result), (ErrorCode::RouteMismatch, 401));
+    }
+    assert_eq!(calls(&platform, BOOTSTRAP), 2);
+}
+
+// A later gate reads the refresh this request already made, even when its own
+// rate-limit slot is spent: the backend gate's refresh found the new route too.
+#[tokio::test]
+async fn a_later_gate_reuses_the_requests_refresh_when_its_slot_is_spent() {
+    let platform = Platform::new();
+    let fs = platform.client();
+    check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
+    let early = member(&platform, Method::GET, "/")
+        .route("route_new")
+        .sign();
+    let result = check(&fs, &early, Method::GET, "/", b"").await;
+    assert_eq!(refusal(result).0, ErrorCode::RouteUnknown);
+    assert_eq!(calls(&platform, BOOTSTRAP), 2);
+    platform.update_config(|config| {
+        config["backendIds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("be_preview"));
+        config["routes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "id": "route_new" }));
+    });
+    let headers = member(&platform, Method::GET, "/")
+        .backend("be_preview")
+        .route("route_new")
+        .sign();
+    let verified = check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
+    assert_eq!(verified.route_id(), "route_new");
+    assert_eq!(calls(&platform, BOOTSTRAP), 3);
+}
+
+#[tokio::test]
+async fn an_unknown_backend_and_route_share_one_refresh() {
+    let platform = Platform::new();
+    let fs = platform.client();
+    check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
+    platform.update_config(|config| {
+        config["backendIds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("be_preview"));
+    });
+    let headers = member(&platform, Method::GET, "/")
+        .backend("be_preview")
+        .route("route_new")
+        .sign();
+    let result = check(&fs, &headers, Method::GET, "/", b"").await;
+    assert_eq!(refusal(result).0, ErrorCode::RouteUnknown);
+    assert_eq!(calls(&platform, BOOTSTRAP), 2);
 }
 
 #[tokio::test]
@@ -490,8 +683,10 @@ async fn an_unknown_key_is_refused_and_not_looked_up_again() {
     let platform = Platform::new();
     let fs = platform.client();
     for _ in 0..3 {
-        let headers = member(&platform, "GET", "/").key_id("rotated-away").sign();
-        let result = check(&fs, &headers, "GET", "/", b"").await;
+        let headers = member(&platform, Method::GET, "/")
+            .key_id("rotated-away")
+            .sign();
+        let result = check(&fs, &headers, Method::GET, "/", b"").await;
         assert_eq!(refusal(result), (ErrorCode::UnknownKeyId, 401));
     }
     assert_eq!(calls(&platform, JWKS), 1);
@@ -531,8 +726,11 @@ async fn invalid_caller_claims_are_refused() {
         ),
     ];
     for (claims, expected) in cases {
-        let headers = platform.request("GET", "/").claims(claims.clone()).sign();
-        let result = check(&fs, &headers, "GET", "/", b"").await;
+        let headers = platform
+            .request(Method::GET, "/")
+            .claims(claims.clone())
+            .sign();
+        let result = check(&fs, &headers, Method::GET, "/", b"").await;
         assert_eq!(refusal(result), (expected, 401), "{claims}");
     }
     let mut no_environment = good.clone();
@@ -540,8 +738,11 @@ async fn invalid_caller_claims_are_refused() {
         .as_object_mut()
         .unwrap()
         .remove("environmentId");
-    let headers = platform.request("GET", "/").claims(no_environment).sign();
-    let result = check(&fs, &headers, "GET", "/", b"").await;
+    let headers = platform
+        .request(Method::GET, "/")
+        .claims(no_environment)
+        .sign();
+    let result = check(&fs, &headers, Method::GET, "/", b"").await;
     assert_eq!(refusal(result), (ErrorCode::EnvironmentMismatch, 401));
 }
 
@@ -556,24 +757,24 @@ async fn an_environment_the_key_does_not_serve_is_refused() {
     });
     let fs = platform.client();
 
-    let production = member(&platform, "GET", "/").sign();
-    let result = check(&fs, &production, "GET", "/", b"").await;
+    let production = member(&platform, Method::GET, "/").sign();
+    let result = check(&fs, &production, Method::GET, "/", b"").await;
     assert_eq!(refusal(result), (ErrorCode::EnvironmentMismatch, 401));
 
     let other = platform
-        .request("GET", "/")
+        .request(Method::GET, "/")
         .environment("env_other")
         .member("org_1", "mem_1", &[])
         .sign();
-    let result = check(&fs, &other, "GET", "/", b"").await;
+    let result = check(&fs, &other, Method::GET, "/", b"").await;
     assert_eq!(refusal(result), (ErrorCode::EnvironmentMismatch, 401));
 
     let served = platform
-        .request("GET", "/")
+        .request(Method::GET, "/")
         .environment("env_ok")
         .member("org_1", "mem_1", &[])
         .sign();
-    let verified = check(&fs, &served, "GET", "/", b"").await.unwrap();
+    let verified = check(&fs, &served, Method::GET, "/", b"").await.unwrap();
     assert_eq!(verified.environment().slug, "preview");
     assert!(!verified.environment().is_production());
 }
@@ -585,8 +786,8 @@ async fn a_key_with_no_accepts_serves_nothing_unless_its_scope_is_all() {
         config["environment"] = json!({ "id": null, "kind": "test", "scope": "production" });
     });
     let fs = platform.client();
-    let headers = member(&platform, "GET", "/").sign();
-    let result = check(&fs, &headers, "GET", "/", b"").await;
+    let headers = member(&platform, Method::GET, "/").sign();
+    let result = check(&fs, &headers, Method::GET, "/", b"").await;
     assert_eq!(refusal(result), (ErrorCode::EnvironmentMismatch, 401));
 }
 
@@ -596,34 +797,40 @@ async fn a_new_environment_is_found_with_one_refresh() {
     let fs = platform.client();
     let preview = || {
         platform
-            .request("GET", "/")
+            .request(Method::GET, "/")
             .environment("env_new")
             .member("org_1", "mem_1", &[])
             .sign()
     };
-    let result = check(&fs, &preview(), "GET", "/", b"").await;
+    let result = check(&fs, &preview(), Method::GET, "/", b"").await;
     assert_eq!(refusal(result), (ErrorCode::EnvironmentUnknown, 401));
     assert_eq!(calls(&platform, BOOTSTRAP), 2);
-    let result = check(&fs, &preview(), "GET", "/", b"").await;
+    let result = check(&fs, &preview(), Method::GET, "/", b"").await;
     assert_eq!(refusal(result), (ErrorCode::EnvironmentUnknown, 401));
     assert_eq!(calls(&platform, BOOTSTRAP), 2);
 
     let platform = Platform::new();
     let fs = platform.client();
-    check(&fs, &member(&platform, "GET", "/").sign(), "GET", "/", b"")
-        .await
-        .unwrap();
+    check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
     platform.update_config(|config| {
         config["environments"].as_array_mut().unwrap().push(json!({
             "id": "env_new", "slug": "pr-1", "name": "PR 1", "kind": "preview", "branch": "pr-1",
         }));
     });
     let headers = platform
-        .request("GET", "/")
+        .request(Method::GET, "/")
         .environment("env_new")
         .member("org_1", "mem_1", &[])
         .sign();
-    let verified = check(&fs, &headers, "GET", "/", b"").await.unwrap();
+    let verified = check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
     assert_eq!(verified.environment().slug, "pr-1");
 }
 
@@ -632,10 +839,14 @@ async fn an_unknown_route_is_refused_after_one_rate_limited_refresh() {
     let platform = Platform::new();
     let fs = platform.client();
     for _ in 0..3 {
-        let headers = member(&platform, "GET", "/").route("route_new").sign();
-        let error = check(&fs, &headers, "GET", "/", b"").await.unwrap_err();
+        let headers = member(&platform, Method::GET, "/")
+            .route("route_new")
+            .sign();
+        let error = check(&fs, &headers, Method::GET, "/", b"")
+            .await
+            .unwrap_err();
         assert_eq!(
-            (error.code(), error.status()),
+            (error.code(), error.status().as_u16()),
             (ErrorCode::RouteUnknown, 403)
         );
         assert_eq!(
@@ -645,7 +856,7 @@ async fn an_unknown_route_is_refused_after_one_rate_limited_refresh() {
     }
     assert_eq!(calls(&platform, BOOTSTRAP), 2);
 
-    let unsigned_route = check(&fs, &HeaderMap::new(), "GET", "/", b"").await;
+    let unsigned_route = check(&fs, &HeaderMap::new(), Method::GET, "/", b"").await;
     assert_eq!(refusal(unsigned_route).0, ErrorCode::MissingSignature);
     assert_eq!(calls(&platform, BOOTSTRAP), 2);
 }
@@ -654,9 +865,15 @@ async fn an_unknown_route_is_refused_after_one_rate_limited_refresh() {
 async fn a_newly_released_route_is_served_after_a_refresh() {
     let platform = Platform::new();
     let fs = platform.client();
-    check(&fs, &member(&platform, "GET", "/").sign(), "GET", "/", b"")
-        .await
-        .unwrap();
+    check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
     platform.update_config(|config| {
         config["routes"]
             .as_array_mut()
@@ -664,11 +881,11 @@ async fn a_newly_released_route_is_served_after_a_refresh() {
             .push(json!({ "id": "route_new" }));
         config["policyVersion"] = json!("pv_2");
     });
-    let headers = member(&platform, "GET", "/")
+    let headers = member(&platform, Method::GET, "/")
         .route("route_new")
         .policy_version("pv_2")
         .sign();
-    let verified = check(&fs, &headers, "GET", "/", b"").await.unwrap();
+    let verified = check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
     assert_eq!(verified.route_id(), "route_new");
     assert_eq!(calls(&platform, BOOTSTRAP), 2);
 }
@@ -677,9 +894,11 @@ async fn a_newly_released_route_is_served_after_a_refresh() {
 async fn a_request_id_is_accepted_once() {
     let platform = Platform::new();
     let fs = platform.client();
-    let headers = member(&platform, "GET", "/").request_id("req_once").sign();
-    check(&fs, &headers, "GET", "/", b"").await.unwrap();
-    let result = check(&fs, &headers, "GET", "/", b"").await;
+    let headers = member(&platform, Method::GET, "/")
+        .request_id("req_once")
+        .sign();
+    check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
+    let result = check(&fs, &headers, Method::GET, "/", b"").await;
     assert_eq!(refusal(result), (ErrorCode::ReplayedNonce, 401));
 }
 
@@ -687,12 +906,14 @@ async fn a_request_id_is_accepted_once() {
 async fn a_refused_request_does_not_consume_its_request_id() {
     let platform = Platform::new();
     let fs = platform.client();
-    let headers = member(&platform, "GET", "/v1/a")
+    let headers = member(&platform, Method::GET, "/v1/a")
         .request_id("req_retry")
         .sign();
-    let result = check(&fs, &headers, "GET", "/v1/tampered", b"").await;
+    let result = check(&fs, &headers, Method::GET, "/v1/tampered", b"").await;
     assert_eq!(refusal(result).0, ErrorCode::BadSignature);
-    check(&fs, &headers, "GET", "/v1/a", b"").await.unwrap();
+    check(&fs, &headers, Method::GET, "/v1/a", b"")
+        .await
+        .unwrap();
 }
 
 struct CountingStore {
@@ -729,12 +950,25 @@ async fn a_custom_nonce_store_decides_and_its_failure_refuses() {
         .nonce_store(Shared(Arc::clone(&store)))
         .build()
         .unwrap();
-    check(&fs, &member(&platform, "GET", "/").sign(), "GET", "/", b"")
-        .await
-        .unwrap();
-    let second = check(&fs, &member(&platform, "GET", "/").sign(), "GET", "/", b"").await;
+    check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
+    let second = check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await;
     assert_eq!(refusal(second), (ErrorCode::ReplayedNonce, 401));
-    let unsigned = check(&fs, &HeaderMap::new(), "GET", "/", b"").await;
+    let unsigned = check(&fs, &HeaderMap::new(), Method::GET, "/", b"").await;
     assert_eq!(refusal(unsigned).0, ErrorCode::MissingSignature);
     assert_eq!(store.seen.load(Ordering::SeqCst), 2);
 
@@ -748,8 +982,8 @@ async fn a_custom_nonce_store_decides_and_its_failure_refuses() {
         .unwrap();
     let result = check(
         &offline,
-        &member(&platform, "GET", "/").sign(),
-        "GET",
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
         "/",
         b"",
     )
@@ -780,26 +1014,30 @@ async fn a_rejected_secret_key_and_an_unavailable_platform_are_reported() {
         .unwrap();
     let error = rejected.ready().await.unwrap_err();
     assert_eq!(
-        (error.code(), error.status()),
+        (error.code(), error.status().as_u16()),
         (ErrorCode::InvalidToken, 401)
     );
 
     let platform = Platform::new();
-    platform.fail_next(BOOTSTRAP, 1, 500);
+    platform.fail_next(BOOTSTRAP, 1, StatusCode::INTERNAL_SERVER_ERROR);
     let fs = platform.client();
-    let headers = member(&platform, "GET", "/").sign();
-    let error = check(&fs, &headers, "GET", "/", b"").await.unwrap_err();
+    let headers = member(&platform, Method::GET, "/").sign();
+    let error = check(&fs, &headers, Method::GET, "/", b"")
+        .await
+        .unwrap_err();
     assert_eq!(
-        (error.code(), error.status()),
-        (ErrorCode::JwksUnavailable, 500)
+        (error.code(), error.status().as_u16()),
+        (ErrorCode::JwksUnavailable, 401)
     );
-    check(&fs, &headers, "GET", "/", b"").await.unwrap();
+    check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
 
     let platform = Platform::new();
-    platform.fail_next(JWKS, 1, 500);
+    platform.fail_next(JWKS, 1, StatusCode::INTERNAL_SERVER_ERROR);
     let fs = platform.client();
-    let headers = member(&platform, "GET", "/").sign();
-    let error = check(&fs, &headers, "GET", "/", b"").await.unwrap_err();
+    let headers = member(&platform, Method::GET, "/").sign();
+    let error = check(&fs, &headers, Method::GET, "/", b"")
+        .await
+        .unwrap_err();
     assert_eq!(error.code(), ErrorCode::JwksUnavailable);
 }
 
@@ -831,9 +1069,9 @@ async fn cached_keys_outlive_a_failed_refresh_until_the_hard_limit() {
     let clock = TestClock::new();
     let fs = clock.client(&platform);
     let verify = || {
-        let headers = member(&platform, "GET", "/").at(clock.now()).sign();
+        let headers = member(&platform, Method::GET, "/").at(clock.now()).sign();
         let fs = fs.clone();
-        async move { check(&fs, &headers, "GET", "/", b"").await }
+        async move { check(&fs, &headers, Method::GET, "/", b"").await }
     };
     verify().await.unwrap();
     assert_eq!(calls(&platform, JWKS), 1);
@@ -846,7 +1084,7 @@ async fn cached_keys_outlive_a_failed_refresh_until_the_hard_limit() {
     verify().await.unwrap();
     assert_eq!(calls(&platform, JWKS), 2);
 
-    platform.fail_next(JWKS, 100, 503);
+    platform.fail_next(JWKS, 100, StatusCode::SERVICE_UNAVAILABLE);
     clock.advance(6 * 60);
     verify().await.unwrap();
     clock.advance(10 * 60);
@@ -863,16 +1101,16 @@ async fn a_cached_configuration_outlives_a_failed_refresh_for_five_minutes() {
     let clock = TestClock::new();
     let fs = clock.client(&platform);
     let verify = || {
-        let headers = member(&platform, "GET", "/").at(clock.now()).sign();
+        let headers = member(&platform, Method::GET, "/").at(clock.now()).sign();
         let fs = fs.clone();
-        async move { check(&fs, &headers, "GET", "/", b"").await }
+        async move { check(&fs, &headers, Method::GET, "/", b"").await }
     };
     verify().await.unwrap();
     clock.advance(30);
     verify().await.unwrap();
     assert_eq!(calls(&platform, BOOTSTRAP), 1);
 
-    platform.fail_next(BOOTSTRAP, 100, 503);
+    platform.fail_next(BOOTSTRAP, 100, StatusCode::SERVICE_UNAVAILABLE);
     clock.advance(60);
     verify().await.unwrap();
     assert_eq!(calls(&platform, BOOTSTRAP), 2);
@@ -884,11 +1122,11 @@ async fn a_cached_configuration_outlives_a_failed_refresh_for_five_minutes() {
 
 async fn verified_with_lane(platform: &Platform, fs: &Client) -> (Context, ResponseLane) {
     let lane = ResponseLane::new();
-    let headers = member(platform, "POST", "/v1/runs").sign();
+    let headers = member(platform, Method::POST, "/v1/runs").sign();
     let verified = check_with(
         fs,
         &headers,
-        "POST",
+        Method::POST,
         "/v1/runs",
         IncomingBody::Bytes(b""),
         Some(lane.clone()),
@@ -933,7 +1171,7 @@ async fn usage_reported_after_the_response_is_delivered_once() {
     let result = verified
         .report([
             Usage::meter("tokens").value("output_tokens", 6),
-            Usage::units("credits", "1.5"),
+            Usage::default().units_consumed("credits", "1.5"),
         ])
         .await
         .unwrap();
@@ -956,8 +1194,8 @@ async fn usage_reported_after_the_response_is_delivered_once() {
 async fn delivery_is_retried_then_given_up() {
     let platform = Platform::new();
     let fs = platform.client();
-    let headers = member(&platform, "GET", "/").sign();
-    let verified = check(&fs, &headers, "GET", "/", b"").await.unwrap();
+    let headers = member(&platform, Method::GET, "/").sign();
+    let verified = check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
     platform.fail_next_reports(2);
     verified
         .report(Usage::meter("calls").value("calls", 1))
@@ -968,9 +1206,15 @@ async fn delivery_is_retried_then_given_up() {
 
     let platform = Platform::new();
     let fs = platform.client();
-    let verified = check(&fs, &member(&platform, "GET", "/").sign(), "GET", "/", b"")
-        .await
-        .unwrap();
+    let verified = check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
     platform.fail_next_reports(10);
     let error = verified
         .report(Usage::meter("calls").value("calls", 1))
@@ -978,7 +1222,7 @@ async fn delivery_is_retried_then_given_up() {
         .unwrap_err();
     assert!(matches!(
         &error,
-        ReportError::NotRecorded { status: Some(503), platform_code: Some(code), .. } if code == "unavailable"
+        ReportError::NotRecorded { status: Some(StatusCode::SERVICE_UNAVAILABLE), platform_code: Some(code), .. } if code == "unavailable"
     ));
     assert_eq!(calls(&platform, EVENTS), 4);
     assert!(platform.reports().is_empty());
@@ -988,10 +1232,16 @@ async fn delivery_is_retried_then_given_up() {
 async fn a_refused_delivery_is_not_retried() {
     let platform = Platform::new();
     let fs = platform.client();
-    let verified = check(&fs, &member(&platform, "GET", "/").sign(), "GET", "/", b"")
-        .await
-        .unwrap();
-    platform.fail_next(EVENTS, 10, 400);
+    let verified = check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
+    platform.fail_next(EVENTS, 10, StatusCode::BAD_REQUEST);
     let error = verified
         .report(Usage::meter("calls").value("calls", 1))
         .await
@@ -999,7 +1249,7 @@ async fn a_refused_delivery_is_not_retried() {
     assert!(matches!(
         error,
         ReportError::NotRecorded {
-            status: Some(400),
+            status: Some(StatusCode::BAD_REQUEST),
             ..
         }
     ));
@@ -1010,9 +1260,15 @@ async fn a_refused_delivery_is_not_retried() {
 async fn delivery_is_refused_locally_when_it_cannot_be_attributed_or_allowed() {
     let platform = Platform::new();
     let fs = platform.client();
-    let no_caller = check(&fs, &platform.request("GET", "/").sign(), "GET", "/", b"")
-        .await
-        .unwrap();
+    let no_caller = check(
+        &fs,
+        &platform.request(Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
     let error = no_caller
         .report(Usage::meter("calls").value("calls", 1))
         .await
@@ -1028,8 +1284,8 @@ async fn delivery_is_refused_locally_when_it_cannot_be_attributed_or_allowed() {
     let verify = || async {
         check(
             &fs,
-            &member(&restricted, "GET", "/").sign(),
-            "GET",
+            &member(&restricted, Method::GET, "/").sign(),
+            Method::GET,
             "/",
             b"",
         )
@@ -1061,9 +1317,15 @@ async fn delivery_is_refused_locally_when_it_cannot_be_attributed_or_allowed() {
     let disabled = Platform::new();
     disabled.update_config(|config| config["metering"]["enabled"] = json!(false));
     let fs = disabled.client();
-    let verified = check(&fs, &member(&disabled, "GET", "/").sign(), "GET", "/", b"")
-        .await
-        .unwrap();
+    let verified = check(
+        &fs,
+        &member(&disabled, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
     let error = verified
         .report(Usage::meter("calls").value("calls", 1))
         .await
@@ -1077,9 +1339,15 @@ async fn delivery_is_refused_locally_when_it_cannot_be_attributed_or_allowed() {
 async fn a_dropped_report_is_still_delivered() {
     let platform = Platform::new();
     let fs = platform.client();
-    let verified = check(&fs, &member(&platform, "GET", "/").sign(), "GET", "/", b"")
-        .await
-        .unwrap();
+    let verified = check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
     platform.fail_next_reports(1);
     let report = verified.report(Usage::meter("calls").value("calls", 1));
     assert!(tokio::time::timeout(Duration::from_millis(20), report)
@@ -1103,7 +1371,7 @@ async fn finish_reports_an_unended_meter_and_shutdown_waits_for_it() {
         .meter_stream()
         .add(Usage::meter("tokens").value("output_tokens", 2))
         .is_ok());
-    lane.close();
+    let _ = lane.close();
 
     verified.finish();
     verified.finish();
@@ -1144,9 +1412,15 @@ async fn a_route_without_post_stream_billing_warns_once_the_meter_is_taken() {
         .on_warning(move |message| lock(&sink).push(message.to_owned()))
         .build()
         .unwrap();
-    let verified = check(&fs, &member(&platform, "GET", "/").sign(), "GET", "/", b"")
-        .await
-        .unwrap();
+    let verified = check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
     assert!(lock(&warnings).is_empty());
     assert!(verified.meter_stream().warning().is_some());
     verified.meter_stream();
@@ -1157,8 +1431,8 @@ async fn a_route_without_post_stream_billing_warns_once_the_meter_is_taken() {
     let declared = platform.client();
     let verified = check(
         &declared,
-        &member(&platform, "GET", "/").sign(),
-        "GET",
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
         "/",
         b"",
     )
@@ -1330,12 +1604,14 @@ async fn abandoned_usage_survives_a_later_report_that_cannot_be_merged() {
     let fs = platform.client();
     let (verified, _lane) = verified_with_lane(&platform, &fs).await;
     verified
-        .report(Usage::units("credits", "999999999"))
+        .report(Usage::default().units_consumed("credits", "999999999"))
         .await
         .unwrap();
     verified.abandon_headers();
 
-    let overflow = verified.report(Usage::units("credits", "1")).await;
+    let overflow = verified
+        .report(Usage::default().units_consumed("credits", "1"))
+        .await;
     assert!(
         matches!(overflow, Err(ReportError::Invalid { .. })),
         "{overflow:?}"
@@ -1352,18 +1628,18 @@ async fn hanging_up_does_not_cancel_a_key_fetch_or_reset_its_limit() {
     let platform = Platform::new();
     let clock = TestClock::new();
     let fs = clock.client(&platform);
-    let warm = member(&platform, "GET", "/").at(clock.now()).sign();
-    check(&fs, &warm, "GET", "/", b"").await.unwrap();
+    let warm = member(&platform, Method::GET, "/").at(clock.now()).sign();
+    check(&fs, &warm, Method::GET, "/", b"").await.unwrap();
     clock.advance(11);
     platform.set_latency(Duration::from_millis(40));
     for _ in 0..5 {
-        let headers = member(&platform, "GET", "/")
+        let headers = member(&platform, Method::GET, "/")
             .at(clock.now())
             .key_id("unknown")
             .sign();
         let hung_up = tokio::time::timeout(
             Duration::from_millis(5),
-            check(&fs, &headers, "GET", "/", b""),
+            check(&fs, &headers, Method::GET, "/", b""),
         )
         .await;
         assert!(hung_up.is_err());
@@ -1381,16 +1657,16 @@ async fn a_failed_first_key_fetch_is_reported_as_unavailable_and_retried_soon() 
     let platform = Platform::new();
     let clock = TestClock::new();
     let fs = clock.client(&platform);
-    platform.fail_next(JWKS, 1, 503);
+    platform.fail_next(JWKS, 1, StatusCode::SERVICE_UNAVAILABLE);
     for _ in 0..3 {
-        let headers = member(&platform, "GET", "/").at(clock.now()).sign();
-        let result = check(&fs, &headers, "GET", "/", b"").await;
+        let headers = member(&platform, Method::GET, "/").at(clock.now()).sign();
+        let result = check(&fs, &headers, Method::GET, "/", b"").await;
         assert_eq!(refusal(result).0, ErrorCode::JwksUnavailable);
     }
     assert_eq!(calls(&platform, JWKS), 1);
     clock.advance(1);
-    let headers = member(&platform, "GET", "/").at(clock.now()).sign();
-    check(&fs, &headers, "GET", "/", b"").await.unwrap();
+    let headers = member(&platform, Method::GET, "/").at(clock.now()).sign();
+    check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
 }
 
 #[tokio::test]
@@ -1442,11 +1718,11 @@ async fn a_request_signed_ahead_of_our_clock_cannot_be_replayed_while_it_is_vali
     let clock = TestClock::new();
     let fs = clock.client(&platform);
     let ahead = clock.now() + Duration::from_secs(250);
-    let headers = member(&platform, "GET", "/").at(ahead).sign();
-    check(&fs, &headers, "GET", "/", b"").await.unwrap();
+    let headers = member(&platform, Method::GET, "/").at(ahead).sign();
+    check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
     for seconds in [310, 200] {
         clock.advance(seconds);
-        let replay = check(&fs, &headers, "GET", "/", b"").await;
+        let replay = check(&fs, &headers, Method::GET, "/", b"").await;
         assert_eq!(
             refusal(replay).0,
             ErrorCode::ReplayedNonce,
@@ -1454,7 +1730,7 @@ async fn a_request_signed_ahead_of_our_clock_cannot_be_replayed_while_it_is_vali
         );
     }
     clock.advance(60);
-    let expired = check(&fs, &headers, "GET", "/", b"").await;
+    let expired = check(&fs, &headers, Method::GET, "/", b"").await;
     assert_eq!(
         refusal(expired).0,
         ErrorCode::ExpiredSignature,
@@ -1468,23 +1744,23 @@ async fn unknown_key_ids_and_failed_refreshes_cannot_drive_calls_to_the_platform
     let clock = TestClock::new();
     let fs = clock.client(&platform);
     for kid in ["a", "b", "a", "c", "b"] {
-        let headers = member(&platform, "GET", "/")
+        let headers = member(&platform, Method::GET, "/")
             .at(clock.now())
             .key_id(kid)
             .sign();
-        let result = check(&fs, &headers, "GET", "/", b"").await;
+        let result = check(&fs, &headers, Method::GET, "/", b"").await;
         assert_eq!(refusal(result).0, ErrorCode::UnknownKeyId);
     }
     assert_eq!(calls(&platform, JWKS), 1);
 
     let verify = || {
-        let headers = member(&platform, "GET", "/").at(clock.now()).sign();
+        let headers = member(&platform, Method::GET, "/").at(clock.now()).sign();
         let fs = fs.clone();
-        async move { check(&fs, &headers, "GET", "/", b"").await }
+        async move { check(&fs, &headers, Method::GET, "/", b"").await }
     };
     verify().await.unwrap();
     clock.advance(6 * 60);
-    platform.fail_next(JWKS, 100, 503);
+    platform.fail_next(JWKS, 100, StatusCode::SERVICE_UNAVAILABLE);
     for _ in 0..5 {
         verify().await.unwrap();
     }
@@ -1502,9 +1778,15 @@ async fn unknown_key_ids_and_failed_refreshes_cannot_drive_calls_to_the_platform
 async fn a_caller_that_goes_away_does_not_abandon_the_shared_refresh() {
     let platform = Platform::new();
     let fs = platform.client();
-    check(&fs, &member(&platform, "GET", "/").sign(), "GET", "/", b"")
-        .await
-        .unwrap();
+    check(
+        &fs,
+        &member(&platform, Method::GET, "/").sign(),
+        Method::GET,
+        "/",
+        b"",
+    )
+    .await
+    .unwrap();
     platform.update_config(|config| {
         config["routes"]
             .as_array_mut()
@@ -1512,26 +1794,32 @@ async fn a_caller_that_goes_away_does_not_abandon_the_shared_refresh() {
             .push(json!({ "id": "route_new" }));
     });
     platform.set_latency(Duration::from_millis(40));
-    let new_route = || member(&platform, "GET", "/").route("route_new").sign();
+    let new_route = || {
+        member(&platform, Method::GET, "/")
+            .route("route_new")
+            .sign()
+    };
 
     let first = new_route();
     let gone = tokio::time::timeout(
         Duration::from_millis(5),
-        check(&fs, &first, "GET", "/", b""),
+        check(&fs, &first, Method::GET, "/", b""),
     )
     .await;
     assert!(gone.is_err(), "the first caller gave up mid-refresh");
     tokio::time::sleep(Duration::from_millis(120)).await;
     platform.set_latency(Duration::ZERO);
 
-    check(&fs, &new_route(), "GET", "/", b"").await.unwrap();
+    check(&fs, &new_route(), Method::GET, "/", b"")
+        .await
+        .unwrap();
     assert_eq!(calls(&platform, BOOTSTRAP), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_deliveries_share_one_failed_secret_fetch() {
     let platform = Platform::new();
-    platform.fail_next(SECRETS, 1000, 503);
+    platform.fail_next(SECRETS, 1000, StatusCode::SERVICE_UNAVAILABLE);
     platform.set_latency(Duration::from_millis(30));
     let fs = platform.client();
     let deliveries: Vec<_> = (0..20)
@@ -1577,7 +1865,7 @@ async fn a_webhook_handler_finishes_when_the_sender_stops_waiting() {
         .webhook(WebhookEventType::PaymentFailed, json!({}))
         .sign();
     let waiting = fs.handle_webhook(
-        "POST",
+        &Method::POST,
         &delivery.headers,
         Bytes::from(delivery.body.clone()),
     );
@@ -1638,13 +1926,13 @@ fn counting(webhooks: Webhooks, event: WebhookEventType, counter: &Arc<AtomicUsi
 async fn deliver(fs: &Client, delivery: &testing::SignedWebhook) -> (u16, Value) {
     let response = fs
         .handle_webhook(
-            "POST",
+            &Method::POST,
             &delivery.headers,
             Bytes::from(delivery.body.clone()),
         )
         .await;
     (
-        response.status,
+        response.status.as_u16(),
         serde_json::from_str(&response.body).unwrap(),
     )
 }
@@ -1709,13 +1997,13 @@ async fn readiness_health_and_replay_reach_are_reported() {
     let fs = platform.client();
     assert!(!fs.is_ready());
     assert!(!fs.health().configuration && !fs.health().verification);
-    assert_eq!(fs.replay_protection(), ReplayProtection::SingleInstance);
+    assert_eq!(fs.replay_protection(), ReplayMode::SingleInstance);
     assert!(!fs.replay_protection().cross_replica());
 
     fs.ready().await.unwrap();
     assert!(fs.is_ready());
     let health = fs.health();
-    assert!(health.secret_key && health.configuration && health.verification && health.metering);
+    assert!(health.configuration && health.verification && health.metering);
     assert_eq!(platform.calls(), [BOOTSTRAP, HEALTH]);
 
     let shared = platform
@@ -1726,7 +2014,7 @@ async fn readiness_health_and_replay_reach_are_reported() {
     assert!(shared.replay_protection().cross_replica());
 
     let failing = Platform::new();
-    failing.fail_next(BOOTSTRAP, 1, 503);
+    failing.fail_next(BOOTSTRAP, 1, StatusCode::SERVICE_UNAVAILABLE);
     let fs = failing.client();
     assert!(fs.ready().await.is_err());
     assert!(!fs.is_ready());
@@ -1764,10 +2052,10 @@ async fn only_post_is_accepted_on_the_webhook_path() {
     let platform = Platform::new();
     let fs = platform.client();
     let response = fs
-        .handle_webhook("GET", &HeaderMap::new(), Bytes::new())
+        .handle_webhook(&Method::GET, &HeaderMap::new(), Bytes::new())
         .await;
-    assert_eq!(response.status, 405);
-    assert_eq!(response.allow, Some("POST"));
+    assert_eq!(response.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(response.allow, Some(Method::POST));
     assert_eq!(response.body, r#"{"error":"method_not_allowed"}"#);
     assert!(platform.calls().is_empty());
 }
@@ -2041,7 +2329,7 @@ async fn unknown_events_are_acknowledged_and_failing_handlers_are_retried() {
 
     let test_event = platform
         .webhook(
-            WebhookEventType::Test,
+            WebhookEventType::WebhookTest,
             json!({ "businessId": BUSINESS_ID, "sentAt": "2026-11-30T00:00:00Z" }),
         )
         .sign();
@@ -2066,7 +2354,7 @@ async fn webhook_bodies_are_capped_and_secret_failures_are_reported() {
     assert!(platform.calls().is_empty());
 
     let platform = Platform::new();
-    platform.fail_next(SECRETS, 1, 403);
+    platform.fail_next(SECRETS, 1, StatusCode::FORBIDDEN);
     let fs = platform.client();
     let delivery = platform
         .webhook(WebhookEventType::SubscriptionCreated, json!({}))
@@ -2090,12 +2378,12 @@ async fn request_for(
     fs: &Client,
     environment: Option<&str>,
 ) -> Result<Context, Error> {
-    let mut request = platform.request("GET", "/");
+    let mut request = platform.request(Method::GET, "/");
     if let Some(id) = environment {
         request = request.environment(id);
     }
     let headers = request.member("org_1", "mem_1", &[]).sign();
-    check(fs, &headers, "GET", "/", b"").await
+    check(fs, &headers, Method::GET, "/", b"").await
 }
 
 async fn webhook_for(
@@ -2209,7 +2497,7 @@ async fn served(
         let request = request_for(platform, &fs, id).await;
         if let Err(error) = &request {
             assert_eq!(
-                (error.code(), error.status()),
+                (error.code(), error.status().as_u16()),
                 (ErrorCode::EnvironmentMismatch, 401)
             );
         }
@@ -2345,7 +2633,7 @@ async fn refused_and_duplicate_deliveries_are_observed() {
     let webhooks = Webhooks::new()
         .store(SharedLease(Arc::clone(&store)))
         .on_rejected(move |rejection| {
-            lock(&rejected).push((rejection.status, rejection.reason));
+            lock(&rejected).push((rejection.status.as_u16(), rejection.reason));
         })
         .on_duplicate(move |id, event_type| {
             lock(&repeated).push((id.to_owned(), event_type));
@@ -2370,7 +2658,10 @@ async fn refused_and_duplicate_deliveries_are_observed() {
                 401,
                 WebhookRejectionReason::Verify(WebhookVerifyError::NoMatchingSignature)
             ),
-            (401, WebhookRejectionReason::EnvironmentMismatch)
+            (
+                401,
+                WebhookRejectionReason::Refused(ErrorCode::EnvironmentMismatch)
+            )
         ]
     );
     assert!(lock(&duplicates).is_empty());
@@ -2446,7 +2737,7 @@ async fn a_webhook_store_stops_a_delivery_running_twice() {
                 .handle(&delivery.headers, Bytes::from(delivery.body))
                 .await;
             let body: Value = serde_json::from_str(&response.body).unwrap();
-            (response.status, body)
+            (response.status.as_u16(), body)
         }
     };
     let fresh = || WebhookClaim::Fresh {
@@ -2541,7 +2832,7 @@ async fn a_standalone_receiver_accepts_either_secret_during_a_rotation() {
     let response = unconfigured
         .handle(&delivery.headers, Bytes::from(delivery.body.clone()))
         .await;
-    assert_eq!(response.status, 503);
+    assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
 
     let platform = Platform::new();
     let explicit = platform
@@ -2749,8 +3040,12 @@ mod vectors {
             );
         }
         for case in routes {
+            // An empty method is not a method `http::Method` can hold.
+            let Ok(method) = Method::from_bytes(text(case, "method").as_bytes()) else {
+                continue;
+            };
             assert_eq!(
-                route_permission(text(case, "subject"), text(case, "method")),
+                route_permission(text(case, "subject"), &method),
                 text(case, "expected"),
                 "{case}"
             );

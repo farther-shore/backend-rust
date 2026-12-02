@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use farthershore_backend::testing::{header_usage, Platform};
 use farthershore_backend::webhooks::{WebhookEventType, Webhooks};
-use farthershore_backend::{Caller, Client, Context, Error, Usage, MAX_BODY_BYTES};
+use farthershore_backend::{Caller, Client, Context, Error, Method, Usage, MAX_BODY_BYTES};
 use serde_json::{json, Value};
 
 mod axum_integration {
@@ -42,7 +42,7 @@ mod axum_integration {
 
         let target = "/api/v1/whoami?a=%2F&b=c%20d";
         let headers = platform
-            .request("GET", target)
+            .request(Method::GET, target)
             .member("org_9", "mem_1", &[])
             .sign();
         let response = reqwest::Client::new()
@@ -55,7 +55,7 @@ mod axum_integration {
         assert_eq!(response.text().await.unwrap(), "org_9");
 
         let signed_for_inner_path = platform
-            .request("GET", "/whoami")
+            .request(Method::GET, "/whoami")
             .member("org_9", "mem_1", &[])
             .sign();
         let response = reqwest::Client::new()
@@ -94,7 +94,7 @@ mod axum_integration {
             .layer(FartherShoreLayer::new(platform.client()));
         let url = serve(app).await;
         let body: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
-        let headers = platform.request("POST", "/echo").body(&body).sign();
+        let headers = platform.request(Method::POST, "/echo").body(&body).sign();
         let response = reqwest::Client::new()
             .post(format!("{url}/echo"))
             .headers(headers)
@@ -126,7 +126,7 @@ mod axum_integration {
             (0..11).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
         );
         let headers = platform
-            .request("POST", "/echo")
+            .request(Method::POST, "/echo")
             .body(&vec![b'a'; 11 * 1024 * 1024])
             .sign();
         let response = reqwest::Client::new()
@@ -197,7 +197,7 @@ mod axum_integration {
         let url = serve(app).await;
         for (path, status, tokens) in [("/run", 200, 4), ("/fail", 403, 9)] {
             let headers = platform
-                .request("POST", path)
+                .request(Method::POST, path)
                 .member("org_1", "mem_1", &[])
                 .sign();
             let response = reqwest::Client::new()
@@ -239,7 +239,7 @@ mod axum_integration {
             .layer(FartherShoreLayer::new(fs.clone()));
         let url = serve(app).await;
         let headers = platform
-            .request("GET", "/stream")
+            .request(Method::GET, "/stream")
             .member("org_1", "mem_1", &[])
             .sign();
         let response = reqwest::Client::new()
@@ -433,7 +433,7 @@ mod environment_isolation {
         let mut calls = Vec::new();
         for round in 0..3 {
             for (id, slug, branch) in environments {
-                let mut request = platform.request("POST", "/records");
+                let mut request = platform.request(Method::POST, "/records");
                 let mut event = platform
                     .webhook(WebhookEventType::SubscriptionCreated, json!({}))
                     .id(&format!("wh_{round}"));
@@ -470,7 +470,7 @@ mod environment_isolation {
 
         // No fallback: a preview without a store reaches no other store.
         let headers = platform
-            .request("POST", "/records")
+            .request(Method::POST, "/records")
             .environment("env_c")
             .member("org_1", "mem_1", &[])
             .sign();
@@ -521,7 +521,7 @@ mod actix_integration {
 
         let target = "/api/v1/whoami?a=%2F&b=c%20d";
         let headers = platform
-            .request("GET", target)
+            .request(Method::GET, target)
             .member("org_7", "mem_1", &[])
             .sign();
         let response = reqwest::Client::new()
@@ -557,7 +557,7 @@ mod actix_integration {
             (0..11).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
         );
         let headers = platform
-            .request("POST", "/echo")
+            .request(Method::POST, "/echo")
             .body(&vec![b'a'; 11 * 1024 * 1024])
             .sign();
         let response = reqwest::Client::new()
@@ -657,7 +657,7 @@ mod actix_integration {
         assert_eq!(handled.load(Ordering::SeqCst), 1);
 
         let headers = platform
-            .request("POST", "/run")
+            .request(Method::POST, "/run")
             .member("org_1", "mem_1", &[])
             .sign();
         let response = client

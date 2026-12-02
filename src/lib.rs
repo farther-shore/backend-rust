@@ -26,7 +26,9 @@
 //! yourself:
 //!
 //! ```no_run
-//! use farthershore_backend::{Client, Error, IncomingBody, IncomingRequest, ResponseLane, Usage};
+//! use farthershore_backend::{
+//!     Client, Error, IncomingBody, IncomingRequest, Method, ResponseLane, Usage,
+//! };
 //!
 //! async fn handle(
 //!     fs: &Client,
@@ -35,7 +37,7 @@
 //! ) -> Result<Vec<(http::HeaderName, http::HeaderValue)>, Error> {
 //!     let response = ResponseLane::new();
 //!     let request = IncomingRequest {
-//!         method: "POST",
+//!         method: Method::POST,
 //!         path: "/v1/widgets",
 //!         raw_query: "",
 //!         headers,
@@ -88,6 +90,7 @@ mod context;
 mod error;
 mod http_client;
 pub mod integration;
+mod names;
 mod nonce;
 mod permissions;
 mod platform;
@@ -95,6 +98,7 @@ mod request;
 mod shared;
 mod usage;
 mod verify;
+mod vocabulary;
 mod webhook_envelope;
 mod webhook_receiver;
 mod webhook_types;
@@ -114,17 +118,21 @@ pub mod testing;
 #[cfg_attr(docsrs, doc(cfg(feature = "tower")))]
 pub mod tower;
 
-pub use claims::{CredentialKind, MemberVia, Principal, SignedContext, Subject};
-pub use client::{Client, ClientBuilder, Health, ReplayProtection, SECRET_KEY_ENV};
+pub use claims::{Principal, SignedContext, Subject};
+pub use client::{Client, ClientBuilder, Health};
 pub use context::{Caller, Context};
-pub use error::{Error, ErrorCode};
+pub use error::Error;
+pub use http::{Method, StatusCode};
 pub use http_client::{BoxError, HttpClient};
 pub use nonce::{MemoryNonceStore, NonceStore};
 pub use permissions::{permission_satisfies, route_permission};
-pub use platform::{Environment, EnvironmentKind, EnvironmentSelector};
+pub use platform::{Environment, EnvironmentSelector};
 pub use request::{body_hash_exempt, Headers, IncomingBody, IncomingRequest, MAX_BODY_BYTES};
-pub use usage::{ReportError, ReportResult, ResponseLane, StreamMeter, Transport, Usage};
-pub use webhooks::WEBHOOK_PATH;
+pub use usage::{BoxFuture, ReportError, ReportResult, ResponseLane, StreamMeter, Usage};
+pub use vocabulary::{
+    CredentialKind, EnvironmentKind, ErrorCode, MemberVia, ReplayMode, SubjectKind, Transport,
+    SECRET_KEY_ENV, WEBHOOK_PATH,
+};
 
 /// Compiles the README's examples as documentation tests.
 #[cfg(all(doctest, feature = "axum", feature = "actix-web", feature = "testing"))]

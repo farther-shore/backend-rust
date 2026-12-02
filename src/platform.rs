@@ -11,12 +11,15 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use serde::Deserialize;
 
-use crate::error::{Error, ErrorCode};
+use http::StatusCode;
+
+use crate::error::Error;
 use crate::http_client::{age, Api, Clock, PlatformError};
+use crate::names;
 use crate::usage::lock;
+use crate::vocabulary::{EnvironmentKind, ErrorCode, SECRET_KEY_ENV};
 use crate::wire::{self, Jwk};
 
-const BOOTSTRAP_PATH: &str = "/v1/runtime/bootstrap";
 const BOOTSTRAP_DEADLINE: Duration = Duration::from_secs(10);
 const BOOTSTRAP_MIN_REFRESH: Duration = Duration::from_secs(30);
 const BOOTSTRAP_MAX_STALE: Duration = Duration::from_secs(300);
@@ -27,15 +30,40 @@ const JWKS_HARD_STALE: Duration = Duration::from_secs(15 * 60);
 const JWKS_MIN_FETCH_INTERVAL: Duration = Duration::from_secs(10);
 const JWKS_COLD_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Whether an environment is production or a preview.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-#[non_exhaustive]
-pub enum EnvironmentKind {
-    /// The production environment.
-    Production,
-    /// A preview environment.
-    Preview,
+/// The codes the platform itself may return when the SDK loads its
+/// configuration.
+const PLATFORM_CODES: [ErrorCode; 19] = [
+    ErrorCode::MissingSignature,
+    ErrorCode::MalformedSignature,
+    ErrorCode::UnknownKeyId,
+    ErrorCode::JwksUnavailable,
+    ErrorCode::BadSignature,
+    ErrorCode::BodyHashMismatch,
+    ErrorCode::RouteMismatch,
+    ErrorCode::ClockSkew,
+    ErrorCode::ExpiredSignature,
+    ErrorCode::ReplayedNonce,
+    ErrorCode::BodyTooLarge,
+    ErrorCode::EnvironmentMismatch,
+    ErrorCode::EnvironmentUnknown,
+    ErrorCode::MissingToken,
+    ErrorCode::InvalidToken,
+    ErrorCode::ContextUnverified,
+    ErrorCode::MemberSubjectRequired,
+    ErrorCode::ServiceSubjectRequired,
+    ErrorCode::SurfaceNotAllowed,
+];
+
+fn platform_code(code: &str) -> Option<ErrorCode> {
+    ErrorCode::parse(code).filter(|known| PLATFORM_CODES.contains(known))
+}
+
+impl<'de> Deserialize<'de> for EnvironmentKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown environment kind {value:?}")))
+    }
 }
 
 /// One of the business's environments.
@@ -56,6 +84,7 @@ pub struct Environment {
 
 impl Environment {
     /// Whether this is the production environment.
+    #[must_use]
     pub fn is_production(&self) -> bool {
         self.id.is_none()
     }
@@ -77,6 +106,7 @@ pub enum EnvironmentSelector {
 
 impl EnvironmentSelector {
     /// Whether `environment` is one this selector names.
+    #[must_use]
     pub fn matches(&self, environment: &Environment) -> bool {
         match (self, &environment.id) {
             (Self::Production, None) => true,
@@ -111,7 +141,7 @@ impl<'de> Deserialize<'de> for Accepts {
         }
         let wire = Wire::deserialize(deserializer)?;
         match wire.non_production {
-            NonProduction::All(all) if all == "all" => Ok(Self {
+            NonProduction::All(all) if all == names::SCOPE_ALL => Ok(Self {
                 production: wire.production,
                 all_non_production: true,
                 non_production: Vec::new(),
@@ -262,8 +292,8 @@ impl Config {
         // SDK fails closed: only a key whose scope is explicitly "all" accepts
         // every environment; any other accepts none.
         let accepts = wire.environment.accepts.unwrap_or_else(|| Accepts {
-            production: wire.environment.scope.as_deref() == Some("all"),
-            all_non_production: wire.environment.scope.as_deref() == Some("all"),
+            production: wire.environment.scope.as_deref() == Some(names::SCOPE_ALL),
+            all_non_production: wire.environment.scope.as_deref() == Some(names::SCOPE_ALL),
             non_production: Vec::new(),
         });
         let positive_or = |value: i64, fallback: i64| if value > 0 { value } else { fallback };
@@ -365,7 +395,7 @@ impl ConfigCache {
         Self {
             api,
             secret_key,
-            endpoint: format!("{api_url}{BOOTSTRAP_PATH}"),
+            endpoint: format!("{api_url}{}", wire::BOOTSTRAP_PATH),
             request,
             clock,
             cached: ArcSwapOption::empty(),
@@ -439,11 +469,11 @@ impl ConfigCache {
                 });
             }
         };
-        let status = response.status().as_u16();
-        if !response.status().is_success() {
+        let status = response.status();
+        if !status.is_success() {
             let platform = PlatformError::parse(response.body()).error;
             let message = platform.message.trim();
-            let known = ErrorCode::from_platform(&platform.code);
+            let known = platform_code(&platform.code);
             let detail = match (known, platform.code.is_empty(), message.is_empty()) {
                 (Some(_), _, false) | (None, true, false) => message.to_owned(),
                 (Some(_), _, true) => platform.code.clone(),
@@ -451,20 +481,21 @@ impl ConfigCache {
                 (None, false, false) => format!("{message} (platform code: {})", platform.code),
                 (None, true, true) => "no error body".to_owned(),
             };
-            if status == 401 || status == 403 {
-                return Err(Error::with_status(
+            let code = status.as_u16();
+            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                return Err(Error::new(
                     ErrorCode::InvalidToken,
-                    status,
-                    format!("FS_SECRET_KEY was rejected by the platform (HTTP {status}): {detail}"),
+                    format!(
+                        "{SECRET_KEY_ENV} was rejected by the platform (HTTP {code}): {detail}"
+                    ),
                 ));
             }
             return self
-                .stale(&format!("HTTP {status}: {detail}"))
+                .stale(&format!("HTTP {code}: {detail}"))
                 .unwrap_or_else(|| {
-                    Err(Error::with_status(
+                    Err(Error::new(
                         known.unwrap_or(ErrorCode::JwksUnavailable),
-                        status,
-                        format!("bootstrap returned HTTP {status}: {detail}"),
+                        format!("bootstrap returned HTTP {code}: {detail}"),
                     ))
                 });
         }

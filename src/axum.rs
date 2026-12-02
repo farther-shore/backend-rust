@@ -29,8 +29,8 @@
 
 use ::axum::extract::FromRequestParts;
 use ::axum::response::{IntoResponse, Response};
+use http::header;
 use http::request::Parts;
-use http::{header, StatusCode};
 
 use crate::integration::unverified;
 pub use crate::tower::FartherShoreLayer;
@@ -60,9 +60,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let status =
-            StatusCode::from_u16(self.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (status, [(header::CONTENT_TYPE, JSON)], self.body()).into_response()
+        (self.status(), [(header::CONTENT_TYPE, JSON)], self.body()).into_response()
     }
 }
 
@@ -70,11 +68,6 @@ impl IntoResponse for Error {
 /// without exposing why.
 impl IntoResponse for ReportError {
     fn into_response(self) -> Response {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            [(header::CONTENT_TYPE, JSON)],
-            r#"{"error":"internal_error"}"#,
-        )
-            .into_response()
+        Error::from(self).into_response()
     }
 }

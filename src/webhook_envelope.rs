@@ -2,7 +2,8 @@
 
 use serde_json::{Map, Value};
 
-use crate::platform::{Environment, EnvironmentKind};
+use crate::platform::Environment;
+use crate::vocabulary::{EnvironmentKind, WebhookEventType};
 
 pub(crate) fn text<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     object.get(key).and_then(Value::as_str)
@@ -17,11 +18,7 @@ pub(crate) fn environment_label(value: &Value) -> Option<Environment> {
         Value::String(text) => Some(Some(text.clone())),
         _ => None,
     };
-    let kind = match text(object, "kind")? {
-        "production" => EnvironmentKind::Production,
-        "preview" => EnvironmentKind::Preview,
-        _ => return None,
-    };
+    let kind = EnvironmentKind::parse(text(object, "kind")?)?;
     let label = Environment {
         id: nullable("id")?,
         slug: text(object, "slug")
@@ -62,7 +59,7 @@ impl Field {
 
 /// The typed keys of each event's data. A key may be absent, but when present
 /// it has this type.
-fn data_fields(event_type: &str) -> &'static [(&'static str, Field)] {
+fn data_fields(event_type: WebhookEventType) -> &'static [(&'static str, Field)] {
     use Field::{NullableNumber, NullableText, Number, Text, TextList};
     const PAYMENT: &[(&str, Field)] = &[
         ("subscriptionId", Text),
@@ -93,25 +90,27 @@ fn data_fields(event_type: &str) -> &'static [(&'static str, Field)] {
         ("removedAt", Text),
     ];
     match event_type {
-        "subscription.created" => &[("subscriptionId", Text), ("compiledPlanId", NullableText)],
-        "subscription.updated" => &[
+        WebhookEventType::SubscriptionCreated => {
+            &[("subscriptionId", Text), ("compiledPlanId", NullableText)]
+        }
+        WebhookEventType::SubscriptionUpdated => &[
             ("subscriptionId", Text),
             ("reason", Text),
             ("lifecycle", Text),
             ("compiledPlanId", NullableText),
         ],
-        "subscription.canceled" => &[
+        WebhookEventType::SubscriptionCanceled => &[
             ("subscriptionId", Text),
             ("reason", Text),
             ("lifecycle", Text),
         ],
-        "payment.succeeded" | "payment.failed" => PAYMENT,
-        "entitlement.changed" => &[
+        WebhookEventType::PaymentSucceeded | WebhookEventType::PaymentFailed => PAYMENT,
+        WebhookEventType::EntitlementChanged => &[
             ("compiledPlanId", Text),
             ("lineageId", NullableText),
             ("status", Text),
         ],
-        "usage.threshold_reached" => &[
+        WebhookEventType::UsageThresholdReached => &[
             ("subscriptionId", Text),
             ("subscriberId", Text),
             ("limitId", Text),
@@ -119,24 +118,29 @@ fn data_fields(event_type: &str) -> &'static [(&'static str, Field)] {
             ("windowStartMs", Number),
             ("windowEndMs", Number),
         ],
-        "balance.low" | "balance.exhausted" => BALANCE,
-        "customer.created" => &[
+        WebhookEventType::BalanceLow | WebhookEventType::BalanceExhausted => BALANCE,
+        WebhookEventType::CustomerCreated => &[
             ("customerId", Text),
             ("email", NullableText),
             ("createdAt", Text),
         ],
-        "customer.deleted" => &[
+        WebhookEventType::CustomerDeleted => &[
             ("customerId", Text),
             ("email", NullableText),
             ("deletedAt", Text),
         ],
-        "customer.member.added" | "customer.member.updated" | "customer.member.removed" => MEMBER,
+        WebhookEventType::CustomerMemberAdded
+        | WebhookEventType::CustomerMemberUpdated
+        | WebhookEventType::CustomerMemberRemoved => MEMBER,
         _ => &[],
     }
 }
 
 /// A known event type must carry the full envelope its handler is promised.
-pub(crate) fn envelope_is_well_formed(envelope: &Map<String, Value>, event_type: &str) -> bool {
+pub(crate) fn envelope_is_well_formed(
+    envelope: &Map<String, Value>,
+    event_type: WebhookEventType,
+) -> bool {
     let created = text(envelope, "createdAt").is_some_and(|at| parse_rfc3339(at).is_some());
     let business = text(envelope, "businessId").is_some_and(|id| !id.is_empty());
     let environment_id = match envelope.get("environmentId") {
@@ -154,7 +158,7 @@ pub(crate) fn envelope_is_well_formed(envelope: &Map<String, Value>, event_type:
     if !(created && business && environment) {
         return false;
     }
-    if event_type == crate::webhook_types::WebhookEventType::Test.as_str() {
+    if event_type == WebhookEventType::WebhookTest {
         return text(data, "businessId").is_some() && text(data, "sentAt").is_some();
     }
     data_fields(event_type)

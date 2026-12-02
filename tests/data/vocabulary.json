@@ -1,0 +1,162 @@
+{
+  "version": 1,
+  "about": "The fixed words every backend SDK shares: error codes and their HTTP statuses, the typed value sets, and the one environment variable an SDK may read. Each SDK defines every value below once, as a typed constant or enum member, in the files scripts/check-backend-sdk-parity.mjs names for it, and a test in each SDK compares its constants with this file. Names use each language's casing: ErrorCode.MISSING_SIGNATURE in TypeScript and Python, ErrorCodeMissingSignature in Go, ErrorCode::MissingSignature in Rust.",
+  "errorCodes": {
+    "refusal": {
+      "about": "Answers to a request that is refused before or by the handler. The body is {\"error\": \"<code>\"} plus the error's scalar details.",
+      "codes": {
+        "missing_signature": 401,
+        "malformed_signature": 401,
+        "unknown_key_id": 401,
+        "jwks_unavailable": 401,
+        "bad_signature": 401,
+        "body_hash_mismatch": 401,
+        "route_mismatch": 401,
+        "clock_skew": 401,
+        "expired_signature": 401,
+        "replayed_nonce": 401,
+        "body_too_large": 413,
+        "environment_mismatch": 401,
+        "environment_unknown": 401,
+        "missing_token": 401,
+        "invalid_token": 401,
+        "context_unverified": 401,
+        "principal_required": 401,
+        "member_subject_required": 403,
+        "service_subject_required": 403,
+        "surface_not_allowed": 403,
+        "route_unknown": 403,
+        "permission_denied": 403,
+        "invalid_json": 400,
+        "internal_error": 500
+      }
+    },
+    "webhook": {
+      "about": "Answers to a platform webhook delivery on the webhook path.",
+      "codes": {
+        "webhook_secrets_unavailable": 503,
+        "webhook_secret_missing": 503,
+        "method_not_allowed": 405,
+        "payload_too_large": 413,
+        "raw_body_unavailable": 400,
+        "invalid_envelope": 400,
+        "business_mismatch": 401,
+        "store_unavailable": 503,
+        "in_flight": 503,
+        "handler_error": 500
+      }
+    },
+    "usage": {
+      "about": "Raised to the handler when usage passed to report or a stream meter is malformed. Never an HTTP answer.",
+      "codes": {
+        "invalid_meter_key": null,
+        "invalid_meter_value": null,
+        "invalid_units_consumed": null
+      }
+    },
+    "startup": {
+      "about": "Raised when the client is created with an option it cannot honour. Never an HTTP answer.",
+      "codes": {
+        "invalid_configuration": null
+      }
+    }
+  },
+  "valueSets": {
+    "Transport": {
+      "about": "How a usage report reached the platform.",
+      "values": {
+        "RESPONSE_HEADERS": "in_band",
+        "POST_STREAM": "post_stream"
+      }
+    },
+    "SubjectKind": {
+      "about": "Whether the caller is a member (a person) or a service account.",
+      "values": {
+        "MEMBER": "member",
+        "SERVICE": "service"
+      }
+    },
+    "MemberVia": {
+      "about": "How a member authenticated.",
+      "values": {
+        "SESSION": "session",
+        "API_KEY": "api_key"
+      }
+    },
+    "CredentialKind": {
+      "about": "The credential a request was made with.",
+      "values": {
+        "PORTAL_SESSION": "portal_session",
+        "API_KEY": "api_key"
+      }
+    },
+    "EnvironmentKind": {
+      "about": "Whether an environment is production or a preview.",
+      "values": {
+        "PRODUCTION": "production",
+        "PREVIEW": "preview"
+      }
+    },
+    "ReplayMode": {
+      "about": "How far replay protection reaches: this process only, or every replica sharing a store.",
+      "values": {
+        "SINGLE_INSTANCE": "single-instance",
+        "SHARED": "shared"
+      }
+    },
+    "WebhookClaimState": {
+      "about": "What a webhook store knows about a delivery id.",
+      "values": {
+        "FRESH": "fresh",
+        "IN_FLIGHT": "in_flight",
+        "PROCESSED": "processed",
+        "SATURATED": "saturated"
+      }
+    },
+    "WebhookVerificationReason": {
+      "about": "Why a webhook signature was not accepted.",
+      "values": {
+        "MISSING_HEADERS": "missing_headers",
+        "INVALID_TIMESTAMP": "invalid_timestamp",
+        "TIMESTAMP_OUT_OF_TOLERANCE": "timestamp_out_of_tolerance",
+        "NO_MATCHING_SIGNATURE": "no_matching_signature"
+      }
+    },
+    "WebhookOutcome": {
+      "about": "What happened to a webhook delivery that was accepted (answered 200 as {\"ok\": true, \"kind\": \"<outcome>\", \"id\": \"<delivery id>\"}).",
+      "values": {
+        "HANDLED": "handled",
+        "IGNORED": "ignored",
+        "UNKNOWN_TYPE": "unknown_type",
+        "DUPLICATE": "duplicate"
+      }
+    },
+    "WebhookEventType": {
+      "about": "The platform events a backend can receive.",
+      "values": {
+        "SUBSCRIPTION_CREATED": "subscription.created",
+        "SUBSCRIPTION_UPDATED": "subscription.updated",
+        "SUBSCRIPTION_CANCELED": "subscription.canceled",
+        "PAYMENT_SUCCEEDED": "payment.succeeded",
+        "PAYMENT_FAILED": "payment.failed",
+        "ENTITLEMENT_CHANGED": "entitlement.changed",
+        "USAGE_THRESHOLD_REACHED": "usage.threshold_reached",
+        "BALANCE_LOW": "balance.low",
+        "BALANCE_EXHAUSTED": "balance.exhausted",
+        "CUSTOMER_CREATED": "customer.created",
+        "CUSTOMER_DELETED": "customer.deleted",
+        "CUSTOMER_MEMBER_ADDED": "customer.member.added",
+        "CUSTOMER_MEMBER_UPDATED": "customer.member.updated",
+        "CUSTOMER_MEMBER_REMOVED": "customer.member.removed",
+        "WEBHOOK_TEST": "webhook.test"
+      }
+    }
+  },
+  "environmentVariables": {
+    "about": "The only environment variable an SDK reads, and only in its from-environment constructor. Every other option is set in code.",
+    "SECRET_KEY": "FS_SECRET_KEY"
+  },
+  "paths": {
+    "WEBHOOK": "/_fs/webhooks"
+  }
+}

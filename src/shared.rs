@@ -6,15 +6,16 @@ use bytes::Bytes;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
-use crate::error::{Error, ErrorCode};
+use crate::error::Error;
 use crate::http_client::{Api, Clock, PlatformError};
+use crate::names;
 use crate::nonce::{NonceStore, RefreshLimiter};
 use crate::platform::{Config, ConfigCache, Environment, EnvironmentSelector, KeyCache};
-use crate::usage::{BoxFuture, Measurement, PostStreamEvent, ReportError, Transport, Units};
+use crate::usage::{BoxFuture, Measurement, PostStreamEvent, ReportError, Units};
+use crate::vocabulary::{ErrorCode, Transport};
 use crate::webhooks::Webhooks;
 use crate::wire;
 
-const HEALTH_PATH: &str = "/v1/runtime/health";
 const HEALTH_DEADLINE: Duration = Duration::from_secs(5);
 const POST_STREAM_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
@@ -105,7 +106,7 @@ impl Shared {
         }
         let request = Api::request(
             http::Method::POST,
-            &format!("{}{HEALTH_PATH}", self.api_url),
+            &format!("{}{}", self.api_url, wire::HEALTH_PATH),
             Some(&self.secret_key),
             Some(Bytes::from(payload.to_string())),
         );
@@ -204,7 +205,7 @@ impl Shared {
     ) -> Result<http::Response<Bytes>, String> {
         let mut request = Api::request(http::Method::POST, endpoint, Some(credential), Some(body))?;
         request.headers_mut().insert(
-            wire::HEADER_METERING_SIGNATURE,
+            names::HEADER_METERING_SIGNATURE,
             signature.parse().map_err(|_| "invalid signature header")?,
         );
         self.api.exchange(request, POST_STREAM_DEADLINE).await
@@ -238,14 +239,14 @@ impl Drop for Pending {
 }
 
 fn refused(response: &http::Response<Bytes>) -> ReportError {
-    let status = response.status().as_u16();
+    let status = response.status();
     let platform = PlatformError::parse(response.body()).error;
     let code = (!platform.code.is_empty()).then_some(platform.code);
     ReportError::NotRecorded {
         transport: Transport::PostStream,
         reason: match &code {
-            Some(code) => format!("the platform returned HTTP {status} {code}"),
-            None => format!("the platform returned HTTP {status}"),
+            Some(code) => format!("the platform returned HTTP {} {code}", status.as_u16()),
+            None => format!("the platform returned HTTP {}", status.as_u16()),
         },
         platform_code: code,
         status: Some(status),

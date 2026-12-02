@@ -19,43 +19,50 @@
 //!    add what [`ResponseGuard::headers`] returns to the response headers,
 //!    and drop the guard when the response body ends or is abandoned.
 
-use std::fmt::Display;
+use std::sync::Arc;
 
-use crate::error::{Error, ErrorCode};
+use crate::error::Error;
+use crate::http_client::BoxError;
 use crate::shared::Pending;
-use crate::{request, wire, Context};
+use crate::vocabulary::ErrorCode;
+use crate::{names, request, Context};
 
 /// The header every request from the gateway carries.
-pub const SIGNATURE_HEADER: &str = wire::HEADER_SIGNATURE;
+pub const SIGNATURE_HEADER: &str = names::HEADER_SIGNATURE;
 
 /// Whether a request header belongs to the platform and must be removed
 /// before the handler runs, so the [`Context`] is the only source of
 /// identity.
+#[must_use]
 pub fn is_platform_header(name: &str) -> bool {
-    name.get(..wire::HEADER_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(wire::HEADER_PREFIX))
+    name.get(..names::HEADER_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(names::HEADER_PREFIX))
 }
 
 /// The refusal for a body over the ceiling: `body_too_large`, 413.
+#[must_use]
 pub fn body_too_large() -> Error {
     request::body_too_large()
 }
 
-/// The refusal for a body that could not be read: `body_hash_mismatch`, 400.
-pub fn body_unreadable(reason: impl Display) -> Error {
-    Error::with_status(
+/// The refusal for a body that could not be read: `body_hash_mismatch`,
+/// 401, since the signed body cannot be checked. `cause` becomes the error's
+/// [`source`](std::error::Error::source).
+pub fn body_unreadable(cause: impl Into<BoxError>) -> Error {
+    let cause: BoxError = cause.into();
+    Error::new(
         ErrorCode::BodyHashMismatch,
-        400,
-        format!("request body could not be read: {reason}"),
+        format!("request body could not be read: {cause}"),
     )
+    .caused_by(Arc::from(cause))
 }
 
 /// The refusal for a handler that asks for a [`Context`] on a request no
 /// integration verified: `context_unverified`, 401.
+#[must_use]
 pub fn unverified() -> Error {
-    Error::with_status(
+    Error::new(
         ErrorCode::ContextUnverified,
-        401,
         "no verified context on this request: the verifying middleware is not mounted before this handler",
     )
 }
@@ -94,6 +101,7 @@ impl ResponseGuard {
     /// Closes the response's header lane and returns the headers to add to
     /// the response: the same as calling `close` on the
     /// [`ResponseLane`](crate::ResponseLane) the request was verified with.
+    #[must_use = "the headers carry the usage and must be added to the response"]
     pub fn headers(&self) -> Vec<(http::HeaderName, http::HeaderValue)> {
         self.context.take_headers()
     }

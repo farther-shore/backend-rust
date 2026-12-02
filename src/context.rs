@@ -2,12 +2,13 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use crate::claims::{CredentialKind, MemberVia, Principal, SignedContext, Subject};
-use crate::error::{Error, ErrorCode};
+use crate::claims::{Principal, SignedContext, Subject};
+use crate::error::Error;
 use crate::permissions::permission_satisfies;
 use crate::platform::Environment;
 use crate::shared::Shared;
 use crate::usage::{lock, ReportError, ReportResult, Reporter, StreamMeter, Usage};
+use crate::vocabulary::{CredentialKind, ErrorCode, MemberVia};
 
 /// A request the gateway signed and this SDK verified. It says who the caller
 /// is and reports what the request used.
@@ -138,9 +139,8 @@ impl Context {
     /// verified but carries none.
     pub fn require_principal(&self) -> Result<&Principal, Error> {
         self.principal().ok_or_else(|| {
-            Error::with_status(
+            Error::new(
                 ErrorCode::PrincipalRequired,
-                401,
                 "the request is verified but carries no caller identity",
             )
         })
@@ -151,6 +151,7 @@ impl Context {
     ///
     /// The gateway has already enforced a route's required permission. Use
     /// this for finer checks inside a handler, such as field-level rules.
+    #[must_use]
     pub fn has_permission(&self, key: &str) -> bool {
         let Some(permissions) = self.permissions() else {
             return false;
@@ -165,9 +166,8 @@ impl Context {
         if self.has_permission(key) {
             return Ok(());
         }
-        Err(Error::with_status(
+        Err(Error::new(
             ErrorCode::PermissionDenied,
-            403,
             format!("missing required permission: {key}"),
         )
         .permission(key))
@@ -178,9 +178,8 @@ impl Context {
     pub fn require_member(&self) -> Result<&str, Error> {
         match self.principal().map(|principal| &principal.subject) {
             Some(Subject::Member { member_id, .. }) => Ok(member_id),
-            _ => Err(Error::with_status(
+            _ => Err(Error::new(
                 ErrorCode::MemberSubjectRequired,
-                403,
                 "this operation requires a member subject (a user session or a personal key)",
             )),
         }
@@ -193,9 +192,8 @@ impl Context {
             Some(Subject::Service {
                 service_account_id, ..
             }) => Ok(service_account_id),
-            _ => Err(Error::with_status(
+            _ => Err(Error::new(
                 ErrorCode::ServiceSubjectRequired,
-                403,
                 "this operation requires a service subject (an org-owned service-account key)",
             )),
         }
@@ -203,6 +201,7 @@ impl Context {
 
     /// How the caller authenticated, or `None` when the request carried no
     /// caller.
+    #[must_use]
     pub fn credential_kind(&self) -> Option<CredentialKind> {
         Some(match &self.principal()?.subject {
             Subject::Member {
@@ -399,9 +398,8 @@ impl TryFrom<Context> for Caller {
         let principal = context.require_principal()?.clone();
         // A principal is only ever derived from signed claims.
         let claims = context.signed_context().cloned().ok_or_else(|| {
-            Error::with_status(
+            Error::new(
                 ErrorCode::ContextUnverified,
-                401,
                 "the request carries a principal without its signed source claims",
             )
         })?;

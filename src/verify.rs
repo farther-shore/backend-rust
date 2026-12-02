@@ -3,10 +3,12 @@ use std::time::UNIX_EPOCH;
 
 use crate::claims::SignedContext;
 use crate::context::Verified;
-use crate::error::{Error, ErrorCode};
+use crate::error::Error;
+use crate::names;
 use crate::platform::{Config, Environment};
 use crate::request::{Extracted, Headers};
 use crate::shared::Shared;
+use crate::vocabulary::{EnvironmentKind, ErrorCode};
 use crate::wire;
 
 /// One configuration refresh shared by the environment and route checks. It
@@ -18,6 +20,12 @@ struct Refresh<'a> {
 }
 
 impl Refresh<'_> {
+    /// Once this request has refreshed, a later gate reads that result
+    /// without asking the limiter again: the fetch already happened.
+    fn acquire(&self, key: &str) -> bool {
+        self.result.is_some() || self.shared.limiter.try_acquire(key)
+    }
+
     async fn get(&mut self) -> &Result<Arc<Config>, Error> {
         match &mut self.result {
             Some(result) => result,
@@ -45,20 +53,20 @@ impl Refresh<'_> {
 pub(crate) fn preflight(shared: &Shared, headers: &dyn Headers) -> Result<(), Error> {
     let malformed = |message: &str| Error::new(ErrorCode::MalformedSignature, message);
     let value = |name: &str| headers.get(name).unwrap_or_default();
-    if value(wire::HEADER_SIGNATURE).is_empty() {
+    if value(names::HEADER_SIGNATURE).is_empty() {
         return Err(Error::new(
             ErrorCode::MissingSignature,
             "request is missing the x-fs-signature header",
         ));
     }
-    let optional = [wire::HEADER_ENVIRONMENT_ID, wire::HEADER_POLICY_VERSION];
+    let optional = [names::HEADER_ENVIRONMENT_ID, names::HEADER_POLICY_VERSION];
     let required = [
-        wire::HEADER_KEY_ID,
-        wire::HEADER_REQUEST_ID,
-        wire::HEADER_TIMESTAMP,
-        wire::HEADER_BUSINESS_ID,
-        wire::HEADER_BACKEND_ID,
-        wire::HEADER_BODY_HASH,
+        names::HEADER_KEY_ID,
+        names::HEADER_REQUEST_ID,
+        names::HEADER_TIMESTAMP,
+        names::HEADER_BUSINESS_ID,
+        names::HEADER_BACKEND_ID,
+        names::HEADER_BODY_HASH,
     ];
     if optional.iter().any(|name| headers.get(name).is_none())
         || required.iter().any(|name| value(name).is_empty())
@@ -67,7 +75,7 @@ pub(crate) fn preflight(shared: &Shared, headers: &dyn Headers) -> Result<(), Er
             "request is missing one or more required x-fs-* headers",
         ));
     }
-    let timestamp: i64 = value(wire::HEADER_TIMESTAMP)
+    let timestamp: i64 = value(names::HEADER_TIMESTAMP)
         .parse()
         .map_err(|_| malformed("x-fs-timestamp is not an integer"))?;
     let (window, skew) = shared.config.loaded().map_or(
@@ -130,12 +138,6 @@ pub(crate) async fn verify(
             "signed business-id does not match this backend's business",
         ));
     }
-    if !config.backend_ids.is_empty() && !config.backend_ids.contains(&request.backend_id) {
-        return Err(Error::new(
-            ErrorCode::RouteMismatch,
-            "signed backend-id is not one this deployment serves",
-        ));
-    }
 
     let canonical = wire::canonical_string(&wire::SigningInput {
         method: &request.method,
@@ -180,7 +182,8 @@ pub(crate) async fn verify(
         shared,
         result: None,
     };
-    let label = resolve_environment(shared, config, environment_id, &mut refresh).await?;
+    check_backend(shared, config, &request.backend_id, &mut refresh).await?;
+    let label = resolve_environment(config, environment_id, &mut refresh).await?;
     shared.check_serves(&label)?;
     check_route(
         shared,
@@ -301,7 +304,6 @@ fn signed_context(header: &str, business_id: &str) -> Result<Option<SignedContex
 }
 
 async fn resolve_environment(
-    shared: &Shared,
     config: &Config,
     id: Option<&str>,
     refresh: &mut Refresh<'_>,
@@ -309,8 +311,11 @@ async fn resolve_environment(
     if let Some(label) = config.environment(id) {
         return Ok(label.clone());
     }
-    let key = format!("environment:{}", id.unwrap_or("production"));
-    if shared.limiter.try_acquire(&key) {
+    let key = format!(
+        "environment:{}",
+        id.unwrap_or(EnvironmentKind::Production.as_str())
+    );
+    if refresh.acquire(&key) {
         if let Ok(fresh) = refresh.get().await {
             if let Some(label) = fresh.environment(id) {
                 return Ok(label.clone());
@@ -320,6 +325,35 @@ async fn resolve_environment(
     Err(Error::new(
         ErrorCode::EnvironmentUnknown,
         "the signed environment is unknown after bootstrap refresh",
+    ))
+}
+
+/// Refuses a backend id this key does not serve. A key's backend ids can grow
+/// while this process runs (a new preview deployment bound to the same
+/// origin), and the gateway signs requests for the new id at once, so an
+/// unknown id triggers one rate-limited refresh before the request is refused.
+/// It runs only after the signature has verified.
+async fn check_backend(
+    shared: &Shared,
+    config: &Config,
+    backend_id: &str,
+    refresh: &mut Refresh<'_>,
+) -> Result<(), Error> {
+    if config.backend_ids.is_empty() || config.backend_ids.contains(backend_id) {
+        return Ok(());
+    }
+    if refresh.acquire(&format!("backend:{backend_id}")) {
+        match refresh.get().await {
+            Ok(fresh) if fresh.backend_ids.contains(backend_id) => return Ok(()),
+            Ok(_) => {}
+            Err(error) => shared.warn(&format!(
+                "bootstrap refresh failed while resolving backend {backend_id:?}: {error}"
+            )),
+        }
+    }
+    Err(Error::new(
+        ErrorCode::RouteMismatch,
+        "signed backend-id is not one this deployment serves",
     ))
 }
 
@@ -347,7 +381,7 @@ async fn check_route(
     } else {
         format!("route:{route_id}")
     };
-    if shared.limiter.try_acquire(&key) {
+    if refresh.acquire(&key) {
         match refresh.get().await {
             Ok(fresh) => known = fresh.route_ids.contains(route_id),
             Err(error) => shared.warn(&format!(
@@ -378,5 +412,5 @@ async fn check_route(
         ErrorCode::RouteUnknown,
         format!("signed route-id {route_id:?} is not served by this backend"),
     )
-    .detail("routeId", route_id))
+    .detail(wire::ROUTE_ID_KEY, route_id))
 }

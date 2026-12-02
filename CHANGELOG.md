@@ -1,0 +1,71 @@
+# Changelog
+
+Every notable change to `farthershore-backend`. The crate follows
+[semantic versioning](https://semver.org); before 1.0, a minor release may
+break the API, and each break is listed here.
+
+## Unreleased
+
+## 0.2.0
+
+The SDK now shares one vocabulary of error codes, statuses and value sets
+with the Node, Go and Python SDKs. Verification, signing, configuration
+loading, usage delivery and health reporting are unchanged.
+
+### Breaking
+
+- `ErrorCode` covers every shared code. New: the webhook codes
+  (`WebhookSecretsUnavailable`, `WebhookSecretMissing`, `MethodNotAllowed`,
+  `PayloadTooLarge`, `RawBodyUnavailable`, `InvalidEnvelope`,
+  `BusinessMismatch`, `StoreUnavailable`, `InFlight`, `HandlerError`), the
+  usage codes (`InvalidMeterKey`, `InvalidMeterValue`, `InvalidUnitsConsumed`)
+  and `InvalidConfiguration`. `Internal` is renamed `InternalError`.
+- `ErrorCode::status()` returns `Option<http::StatusCode>` from one table, and
+  is `None` for the codes that are never an HTTP answer.
+- `Error::status()` returns `http::StatusCode` instead of `u16`, and
+  `std::error::Error::source()` now returns the underlying cause.
+- A failure to load the configuration is answered with its code's status from
+  the shared table: a rejected secret key is 401 `invalid_token` (it was the
+  platform's 401 or 403), and any other failure is its code's status, usually
+  401 `jwks_unavailable` (it was the platform's own status, such as 500).
+- `ClientBuilder::build` and `Webhooks` report a bad option (an empty
+  environment list, a malformed webhook secret, no HTTP client) with
+  `invalid_configuration`; these were `invalid_token`, `jwks_unavailable` or
+  `internal`. A missing secret key is still `missing_token`.
+- `ReplayProtection` is renamed `ReplayMode`.
+- `WebhookEventType::Test` is renamed `WebhookEventType::WebhookTest`.
+- `WebhookRejectionReason` is now `Verify(WebhookVerifyError)` or
+  `Refused(ErrorCode)`, and its `status()` returns `StatusCode`.
+- `WebhookResponse::status` and `WebhookRejection::status` are `StatusCode`;
+  `WebhookResponse::allow` is `Option<Method>`.
+- Methods are `http::Method` (re-exported as `farthershore_backend::Method`)
+  in `IncomingRequest::method`, `Client::handle_webhook`, `route_permission`
+  and `testing::Platform::request`.
+- `Usage::units` is removed. Report units with no meter as
+  `Usage::default().units_consumed(unit, amount)`.
+- `Health` no longer carries the secret key.
+- The client no longer reads `FS_CORE_URL`. Set a non-production API with
+  `ClientBuilder::api_url`; `FS_SECRET_KEY` is the only variable the SDK reads.
+- `integration::body_unreadable` answers 401 `body_hash_mismatch` (it was
+  400), with the read error as its source.
+- A webhook body the integration cannot read is answered 400
+  `raw_body_unavailable` (it was `invalid_body`).
+- `testing::Platform::fail_next` takes a `StatusCode`.
+- `#[must_use]` is added to builders, accessors and pure functions, so an
+  ignored result is now a warning.
+
+### Added
+
+- `SubjectKind` and `Subject::kind()`.
+- `WebhookOutcome`: `Handled`, `Ignored`, `UnknownType` or `Duplicate`.
+- `ALL`, `as_str`, `parse` and `Display` on every value set: `ErrorCode`,
+  `Transport`, `SubjectKind`, `MemberVia`, `CredentialKind`,
+  `EnvironmentKind`, `ReplayMode`, `WebhookVerifyError`, `WebhookOutcome` and
+  `WebhookEventType`.
+- `SECRET_KEY_ENV` and `WEBHOOK_PATH` at the crate root, and `Method`,
+  `StatusCode` and `BoxFuture` re-exported there.
+- `WebhookVerifyError::status()` and `WebhookResponse::raw_body_unavailable()`.
+
+## 0.1.1
+
+The release this changelog starts from.

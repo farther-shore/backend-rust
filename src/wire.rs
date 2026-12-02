@@ -8,23 +8,27 @@ use hmac::{Hmac, KeyInit as _, Mac as _};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-pub(crate) const HEADER_SIGNATURE: &str = "x-fs-signature";
-pub(crate) const HEADER_KEY_ID: &str = "x-fs-key-id";
-pub(crate) const HEADER_REQUEST_ID: &str = "x-fs-request-id";
-pub(crate) const HEADER_TIMESTAMP: &str = "x-fs-timestamp";
-pub(crate) const HEADER_BUSINESS_ID: &str = "x-fs-business-id";
-pub(crate) const HEADER_ENVIRONMENT_ID: &str = "x-fs-environment-id";
-pub(crate) const HEADER_BACKEND_ID: &str = "x-fs-backend-id";
-pub(crate) const HEADER_ROUTE_ID: &str = "x-fs-route-id";
-pub(crate) const HEADER_POLICY_VERSION: &str = "x-fs-policy-version";
-pub(crate) const HEADER_BODY_HASH: &str = "x-fs-body-hash";
-pub(crate) const HEADER_CONTEXT: &str = "x-fs-context";
+/// The platform endpoints the SDK calls, under the API base URL.
+pub(crate) const BOOTSTRAP_PATH: &str = "/v1/runtime/bootstrap";
+pub(crate) const HEALTH_PATH: &str = "/v1/runtime/health";
+pub(crate) const WEBHOOK_SECRETS_PATH: &str = "/v1/runtime/webhook-secrets";
 
-pub(crate) const HEADER_METERING: &str = "x-fs-metering";
-pub(crate) const HEADER_METERING_SIGNATURE: &str = "x-fs-metering-sig";
-pub(crate) const HEADER_METERING_TOKEN: &str = "x-fs-metering-token";
+/// The decision a caller context gives for permissions no role assigns.
+pub(crate) const DECISION_ALLOW: &str = "allow";
+pub(crate) const DECISION_DENY: &str = "deny";
 
-pub(crate) const HEADER_PREFIX: &str = "x-fs-";
+/// What the SDK tells the platform about this process.
+pub(crate) const SDK_LANGUAGE: &str = "rust";
+pub(crate) const HEALTH_READY: &str = "ready";
+pub(crate) const HEALTH_STOPPING: &str = "stopping";
+
+/// The key of the code in a refusal body: `{"error": "<code>"}`.
+pub(crate) const ERROR_KEY: &str = "error";
+/// The key of a refused route's id in a `route_unknown` body.
+pub(crate) const ROUTE_ID_KEY: &str = "routeId";
+
+/// The prefixes a secret key starts with.
+const SECRET_KEY_PREFIXES: [&str; 2] = ["fsrt_live_", "fsrt_test_"];
 
 pub(crate) const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const EMPTY_BODY_SHA256: &str =
@@ -249,5 +253,12 @@ pub(crate) fn encode_context(claims: &serde_json::Value) -> String {
 }
 
 pub(crate) fn secret_key_is_valid(key: &str) -> bool {
-    key.starts_with("fsrt_live_") || key.starts_with("fsrt_test_")
+    SECRET_KEY_PREFIXES
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+/// The secret key prefixes, for a message: `fsrt_live_ or fsrt_test_`.
+pub(crate) fn secret_key_prefixes() -> String {
+    SECRET_KEY_PREFIXES.join(" or ")
 }

@@ -1,5 +1,7 @@
-use crate::error::{Error, ErrorCode};
+use crate::error::Error;
+use crate::names;
 use crate::usage::ResponseLane;
+use crate::vocabulary::ErrorCode;
 use crate::wire;
 
 /// Read access to a request's headers. Implemented for [`http::HeaderMap`]
@@ -32,7 +34,7 @@ pub enum IncomingBody<'a> {
 #[allow(missing_debug_implementations)]
 pub struct IncomingRequest<'a> {
     /// The request method.
-    pub method: &'a str,
+    pub method: http::Method,
     /// The path exactly as it was sent: no host, no query, and not
     /// percent-decoded.
     pub path: &'a str,
@@ -51,6 +53,7 @@ pub struct IncomingRequest<'a> {
 /// body: `text/event-stream`, `application/octet-stream` and
 /// `multipart/form-data`. Matching ignores case and parameters such as a
 /// multipart boundary.
+#[must_use]
 pub fn body_hash_exempt(content_type: &str) -> bool {
     wire::body_hash_exempt(content_type)
 }
@@ -83,7 +86,7 @@ pub(crate) struct Extracted {
 impl Extracted {
     pub(crate) fn read(request: IncomingRequest<'_>) -> Self {
         let header = |name: &str| request.headers.get(name).map(str::to_owned);
-        let signature = header(wire::HEADER_SIGNATURE).unwrap_or_default();
+        let signature = header(names::HEADER_SIGNATURE).unwrap_or_default();
         let body_hash = match request.body {
             _ if signature.is_empty() => Ok(String::new()),
             IncomingBody::Exempt => Ok(wire::STREAMING_BODY_HASH.to_owned()),
@@ -92,20 +95,20 @@ impl Extracted {
             IncomingBody::Bytes(body) => Ok(wire::sha256_hex(body)),
         };
         Self {
-            method: request.method.to_owned(),
+            method: request.method.as_str().to_owned(),
             path: request.path.to_owned(),
             raw_query: request.raw_query.to_owned(),
             signature,
-            kid: header(wire::HEADER_KEY_ID).unwrap_or_default(),
-            request_id: header(wire::HEADER_REQUEST_ID).unwrap_or_default(),
-            timestamp: header(wire::HEADER_TIMESTAMP).unwrap_or_default(),
-            business_id: header(wire::HEADER_BUSINESS_ID).unwrap_or_default(),
-            backend_id: header(wire::HEADER_BACKEND_ID).unwrap_or_default(),
-            environment: header(wire::HEADER_ENVIRONMENT_ID),
-            route_id: header(wire::HEADER_ROUTE_ID).unwrap_or_default(),
-            policy_version: header(wire::HEADER_POLICY_VERSION),
-            signed_body_hash: header(wire::HEADER_BODY_HASH).unwrap_or_default(),
-            context: header(wire::HEADER_CONTEXT).unwrap_or_default(),
+            kid: header(names::HEADER_KEY_ID).unwrap_or_default(),
+            request_id: header(names::HEADER_REQUEST_ID).unwrap_or_default(),
+            timestamp: header(names::HEADER_TIMESTAMP).unwrap_or_default(),
+            business_id: header(names::HEADER_BUSINESS_ID).unwrap_or_default(),
+            backend_id: header(names::HEADER_BACKEND_ID).unwrap_or_default(),
+            environment: header(names::HEADER_ENVIRONMENT_ID),
+            route_id: header(names::HEADER_ROUTE_ID).unwrap_or_default(),
+            policy_version: header(names::HEADER_POLICY_VERSION),
+            signed_body_hash: header(names::HEADER_BODY_HASH).unwrap_or_default(),
+            context: header(names::HEADER_CONTEXT).unwrap_or_default(),
             body_hash,
             response: request.response,
         }

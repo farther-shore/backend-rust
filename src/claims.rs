@@ -1,5 +1,6 @@
 use serde_json::{Map, Value};
 
+use crate::vocabulary::{MemberVia, SubjectKind};
 use crate::wire;
 
 /// The verified caller behind a request: the customer organization and
@@ -37,25 +38,15 @@ pub enum Subject {
     },
 }
 
-/// How a member authenticated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum MemberVia {
-    /// Signed in to the portal.
-    Session,
-    /// A personal API key.
-    ApiKey,
-}
-
-/// How a caller authenticated, as returned by
-/// [`Context::credential_kind`](crate::Context::credential_kind).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum CredentialKind {
-    /// A member signed in to the portal.
-    PortalSession,
-    /// A personal key or any service account key.
-    ApiKey,
+impl Subject {
+    /// Whether the subject is a member or a service account.
+    #[must_use]
+    pub fn kind(&self) -> SubjectKind {
+        match self {
+            Self::Member { .. } => SubjectKind::Member,
+            Self::Service { .. } => SubjectKind::Service,
+        }
+    }
 }
 
 /// The caller context the gateway attached to a request. It is authentic
@@ -155,10 +146,7 @@ impl SignedContext {
         let sub = non_empty(raw.get("sub"))?;
         let org = non_empty(raw.get("org"))?;
         non_empty(raw.get("businessId"))?;
-        let kind = raw.get("subjectKind").and_then(Value::as_str)?;
-        if kind != "member" && kind != "service" {
-            return None;
-        }
+        let kind = SubjectKind::parse(raw.get("subjectKind").and_then(Value::as_str)?)?;
         for key in [
             "permissions",
             "roles",
@@ -168,7 +156,7 @@ impl SignedContext {
             string_array(raw, key).ok()?;
         }
         if let Some(decision) = raw.get("unassignedPermissionDecision") {
-            if decision != "allow" && decision != "deny" {
+            if decision != wire::DECISION_ALLOW && decision != wire::DECISION_DENY {
                 return None;
             }
         }
@@ -187,7 +175,7 @@ impl SignedContext {
             }
         }
 
-        if kind == "service" {
+        if kind == SubjectKind::Service {
             if let Some(explicit) = present(raw.get("serviceAccountId")) {
                 if non_empty(Some(&explicit))? != sub {
                     return None;

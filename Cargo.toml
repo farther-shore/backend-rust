@@ -1,6 +1,6 @@
 [package]
 name = "farthershore-backend"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Farther Shore backend SDK: verify gateway-signed requests, read the caller, report usage."
@@ -11,7 +11,7 @@ documentation = "https://docs.rs/farthershore-backend"
 readme = "README.md"
 keywords = ["farthershore", "middleware", "billing", "axum", "actix"]
 categories = ["web-programming", "authentication", "api-bindings"]
-include = ["src/**", "!src/tests.rs", "README.md", "LICENSE"]
+include = ["src/**", "!src/tests.rs", "README.md", "CHANGELOG.md", "LICENSE"]
 
 [lib]
 name = "farthershore_backend"

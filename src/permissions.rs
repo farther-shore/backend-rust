@@ -1,4 +1,8 @@
+use http::Method;
+
 const WILDCARD: &str = "*";
+const READ: &str = "read";
+const WRITE: &str = "write";
 
 /// Whether the granted permissions satisfy the required one: by the global
 /// `"*"` grant, by the exact key, or by `"<subject>:*"`. A required
@@ -14,6 +18,7 @@ const WILDCARD: &str = "*";
 /// assert!(permission_satisfies("widgets:write", &["widgets:*"]));
 /// assert!(!permission_satisfies("widgets:write", &["widgets:read"]));
 /// ```
+#[must_use]
 pub fn permission_satisfies<S: AsRef<str>>(required: &str, granted: &[S]) -> bool {
     let has = |key: &str| granted.iter().any(|grant| grant.as_ref() == key);
     if has(WILDCARD) || has(required) {
@@ -43,15 +48,19 @@ pub fn permission_satisfies<S: AsRef<str>>(required: &str, granted: &[S]) -> boo
 /// `"<subject>:read"` for GET, HEAD and OPTIONS, and `"<subject>:write"` for
 /// everything else.
 ///
-/// ```
-/// use farthershore_backend::route_permission;
+/// A method is compared by name, ignoring case.
 ///
-/// assert_eq!(route_permission("widgets", "GET"), "widgets:read");
-/// assert_eq!(route_permission("widgets", "delete"), "widgets:write");
 /// ```
-pub fn route_permission(subject: &str, method: &str) -> String {
-    let read = ["GET", "HEAD", "OPTIONS"]
+/// use farthershore_backend::{route_permission, Method};
+///
+/// assert_eq!(route_permission("widgets", &Method::GET), "widgets:read");
+/// assert_eq!(route_permission("widgets", &Method::DELETE), "widgets:write");
+/// ```
+#[must_use]
+pub fn route_permission(subject: &str, method: &Method) -> String {
+    let reads = [Method::GET, Method::HEAD, Method::OPTIONS]
         .iter()
-        .any(|read| method.eq_ignore_ascii_case(read));
-    format!("{subject}:{}", if read { "read" } else { "write" })
+        .any(|read| method.as_str().eq_ignore_ascii_case(read.as_str()));
+    let verb = if reads { READ } else { WRITE };
+    format!("{subject}:{verb}")
 }

@@ -11,16 +11,18 @@ use serde_json::Value;
 
 use crate::error::Error;
 use crate::http_client::Api;
-use crate::platform::{Config, Environment, EnvironmentKind};
+use crate::names;
+use crate::platform::{Config, Environment};
 use crate::shared::Shared;
 use crate::usage::lock;
+use crate::vocabulary::{EnvironmentKind, ErrorCode};
 use crate::webhook_envelope::{environment_label, parse_rfc3339, text};
 use crate::webhooks::{
-    secret_missing, secrets_unavailable, verify_delivery, DeliveryHeaders, WebhookRejectionReason,
-    WebhookResponse, WebhookVerifyError,
+    secret_missing, secrets_unavailable, verify_delivery, DeliveryHeaders, WebhookResponse,
+    WebhookVerifyError,
 };
+use crate::wire;
 
-const SECRETS_PATH: &str = "/v1/runtime/webhook-secrets";
 const SECRETS_DEADLINE: Duration = Duration::from_secs(10);
 const SECRETS_MAX_CACHE: Duration = Duration::from_secs(300);
 const SECRETS_FORCED_REFRESH: Duration = Duration::from_secs(10);
@@ -87,11 +89,18 @@ impl SecretsError {
 }
 
 fn scope_is_valid(scope: &str) -> bool {
-    matches!(scope, "all" | "production" | "non-production")
+    [
+        names::SCOPE_ALL,
+        names::SCOPE_PRODUCTION,
+        names::SCOPE_NON_PRODUCTION,
+    ]
+    .contains(&scope)
         || scope
-            .strip_prefix("kind:")
+            .strip_prefix(names::SCOPE_KIND_PREFIX)
             .is_some_and(|kind| !kind.is_empty() && !kind.contains(':'))
-        || scope.strip_prefix("env:").is_some_and(|id| !id.is_empty())
+        || scope
+            .strip_prefix(names::SCOPE_ENVIRONMENT_PREFIX)
+            .is_some_and(|id| !id.is_empty())
 }
 
 fn flatten(body: &SecretsBody, now: SystemTime) -> Result<Vec<ScopedSecret>, SecretsError> {
@@ -148,11 +157,12 @@ async fn secrets_for(
             let forced_recently = state.last_forced.is_some_and(|at| {
                 now.duration_since(at).unwrap_or(Duration::ZERO) < SECRETS_FORCED_REFRESH
             });
-            if if force {
+            let reusable = if force {
                 forced_recently
             } else {
                 now < *expires_at
-            } {
+            };
+            if reusable {
                 return flatten(body, now);
             }
         }
@@ -190,7 +200,7 @@ async fn secrets_for(
 async fn fetch_secrets(shared: &Shared) -> Option<Arc<SecretsBody>> {
     let request = Api::request(
         http::Method::GET,
-        &format!("{}{SECRETS_PATH}", shared.api_url),
+        &format!("{}{}", shared.api_url, wire::WEBHOOK_SECRETS_PATH),
         Some(&shared.secret_key),
         None,
     )
@@ -231,12 +241,12 @@ async fn validate_envelope(
     };
     let invalid = || {
         Ok(Some(WebhookResponse::rejected(
-            WebhookRejectionReason::InvalidEnvelope,
+            ErrorCode::InvalidEnvelope.into(),
         )))
     };
     let mismatch = || {
         Ok(Some(WebhookResponse::rejected(
-            WebhookRejectionReason::EnvironmentMismatch,
+            ErrorCode::EnvironmentMismatch.into(),
         )))
     };
     let environment_id = match envelope.get("environmentId") {
@@ -283,14 +293,12 @@ async fn validate_envelope(
     }
 
     let historical = environment_id.is_some() && listed.is_none();
-    let kind = match label.kind {
-        EnvironmentKind::Production => "production",
-        EnvironmentKind::Preview => "preview",
-    };
+    let kind = label.kind.as_str();
     let covers_kind = |scope: Option<&str>| {
-        scope == Some("all")
-            || scope.and_then(|scope| scope.strip_prefix("kind:")) == Some(kind)
-            || (scope == Some("non-production") && label.kind != EnvironmentKind::Production)
+        scope == Some(names::SCOPE_ALL)
+            || scope.and_then(|scope| scope.strip_prefix(names::SCOPE_KIND_PREFIX)) == Some(kind)
+            || (scope == Some(names::SCOPE_NON_PRODUCTION)
+                && label.kind != EnvironmentKind::Production)
     };
     // Only broad scopes may authorize an environment that no longer exists;
     // environment scopes keep exact-id custody.
@@ -313,7 +321,7 @@ async fn validate_envelope(
     shared.check_serves(listed.unwrap_or(&label))?;
     if text(&envelope, "businessId") != Some(config.business_id.as_str()) {
         return Ok(Some(WebhookResponse::rejected(
-            WebhookRejectionReason::BusinessMismatch,
+            ErrorCode::BusinessMismatch.into(),
         )));
     }
     Ok(None)
@@ -381,7 +389,8 @@ async fn answer(
         let mut rejected = validate_envelope(shared, &body, Some(&matching(&scoped))).await;
         // Reused secrets may predate a new environment the endpoint now
         // covers: re-read them once before refusing.
-        if matches!(&rejected, Ok(Some(response)) if response.status == 401) {
+        if matches!(&rejected, Ok(Some(response)) if response.status == http::StatusCode::UNAUTHORIZED)
+        {
             scoped = match secrets_for(shared, cache, true).await {
                 Ok(scoped) => scoped,
                 Err(error) => return error.response(),

@@ -44,9 +44,9 @@ use tower_layer::Layer;
 use tower_service::Service;
 
 use crate::integration::{body_too_large, body_unreadable, is_platform_header, ResponseGuard};
-use crate::webhooks::{WebhookResponse, WEBHOOK_PATH};
+use crate::webhooks::WebhookResponse;
 use crate::{body_hash_exempt, BoxError, Client, Context, Error, ResponseLane, MAX_BODY_BYTES};
-use crate::{IncomingBody, IncomingRequest};
+use crate::{IncomingBody, IncomingRequest, WEBHOOK_PATH};
 
 /// Wraps a service so every request is verified before it runs. See the
 /// [module documentation](self).
@@ -239,13 +239,14 @@ impl<B: Body> Body for ResponseBody<B> {
     }
 }
 
-fn json_response<B>(status: u16, body: String) -> Response<ResponseBody<B>> {
+const JSON: &str = "application/json; charset=utf-8";
+
+fn json_response<B>(status: StatusCode, body: String) -> Response<ResponseBody<B>> {
     let mut response = Response::new(ResponseBody::full(Bytes::from(body)));
-    *response.status_mut() =
-        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    *response.status_mut() = status;
     response.headers_mut().insert(
         http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json; charset=utf-8"),
+        http::HeaderValue::from_static(JSON),
     );
     response
 }
@@ -253,9 +254,9 @@ fn json_response<B>(status: u16, body: String) -> Response<ResponseBody<B>> {
 fn webhook_response<B>(answer: WebhookResponse) -> Response<ResponseBody<B>> {
     let mut response = json_response(answer.status, answer.body);
     if let Some(allow) = answer.allow {
-        response
-            .headers_mut()
-            .insert(http::header::ALLOW, http::HeaderValue::from_static(allow));
+        if let Ok(value) = http::HeaderValue::from_str(allow.as_str()) {
+            response.headers_mut().insert(http::header::ALLOW, value);
+        }
     }
     response
 }
@@ -359,19 +360,19 @@ where
             let uri = sent_uri(&parts);
             if uri.path() == WEBHOOK_PATH {
                 let limit = client.webhook_max_body_bytes();
-                let body = match parts.method == http::Method::POST {
-                    false => Bytes::new(),
-                    true => match read_bounded(&parts.headers, body, limit).await {
+                let mut received = Bytes::new();
+                if parts.method == http::Method::POST {
+                    received = match read_bounded(&parts.headers, body, limit).await {
                         Ok(Some(body)) => body,
                         Ok(None) => {
                             return Ok(webhook_response(WebhookResponse::payload_too_large()))
                         }
                         Err(_) => {
-                            return Ok(json_response(400, r#"{"error":"invalid_body"}"#.to_owned()))
+                            return Ok(webhook_response(WebhookResponse::raw_body_unavailable()))
                         }
-                    },
-                };
-                let answer = client.handle_webhook(parts.method.as_str(), &parts.headers, body);
+                    };
+                }
+                let answer = client.handle_webhook(&parts.method, &parts.headers, received);
                 return Ok(webhook_response(answer.await));
             }
 
@@ -398,7 +399,7 @@ where
 
             let lane = ResponseLane::new();
             let verifying = client.verify_request(IncomingRequest {
-                method: parts.method.as_str(),
+                method: parts.method.clone(),
                 path: uri.path(),
                 raw_query: uri.query().unwrap_or_default(),
                 headers: &parts.headers,
