@@ -6,6 +6,12 @@ break the API, and each break is listed here.
 
 ## Unreleased
 
+## 0.2.1
+
+### Fixed
+
+- A malformed permission token now means nothing: a requirement such as `a:` (empty verb), `*:read` (starred subject) or the empty string is denied, and a malformed or non-string grant satisfies nothing. The same rule now holds in every SDK.
+
 ## 0.2.0
 
 The SDK now shares one vocabulary of error codes, statuses and value sets

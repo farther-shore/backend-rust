@@ -6,7 +6,8 @@ const WRITE: &str = "write";
 
 /// Whether the granted permissions satisfy the required one: by the global
 /// `"*"` grant, by the exact key, or by `"<subject>:*"`. A required
-/// `"<subject>:*"` is satisfied by any grant on that subject.
+/// `"<subject>:*"` is satisfied by any valid grant on that subject.
+/// Malformed requirements are denied and malformed grants are ignored.
 ///
 /// This is the pure rule. Use
 /// [`Context::has_permission`](crate::Context::has_permission) to check a
@@ -20,28 +21,31 @@ const WRITE: &str = "write";
 /// ```
 #[must_use]
 pub fn permission_satisfies<S: AsRef<str>>(required: &str, granted: &[S]) -> bool {
-    let has = |key: &str| granted.iter().any(|grant| grant.as_ref() == key);
-    if has(WILDCARD) || has(required) {
-        return true;
-    }
-    let Some((subject, verb)) = required.split_once(':') else {
-        return false;
-    };
-    // A literal "*" subject never takes the subject-wildcard rule: only the
-    // bare "*" grant is global.
-    if subject.is_empty() || verb.is_empty() || subject == WILDCARD {
+    let required_parts = permission_parts(required);
+    if required != WILDCARD && required_parts.is_none() {
         return false;
     }
-    if has(&format!("{subject}:{WILDCARD}")) {
-        return true;
+    granted.iter().any(|grant| {
+        let grant = grant.as_ref();
+        if grant == WILDCARD {
+            return true;
+        }
+        match (required_parts, permission_parts(grant)) {
+            (Some((subject, verb)), Some((grant_subject, grant_verb))) => {
+                subject == grant_subject
+                    && (verb == WILDCARD || grant_verb == WILDCARD || grant_verb == verb)
+            }
+            _ => false,
+        }
+    })
+}
+
+fn permission_parts(token: &str) -> Option<(&str, &str)> {
+    let (subject, verb) = token.split_once(':')?;
+    if subject.is_empty() || subject == WILDCARD || verb.is_empty() {
+        return None;
     }
-    verb == WILDCARD
-        && granted.iter().any(|grant| {
-            grant
-                .as_ref()
-                .strip_prefix(subject)
-                .is_some_and(|rest| rest.starts_with(':'))
-        })
+    Some((subject, verb))
 }
 
 /// The conventional permission for a subject and an HTTP method:
@@ -63,4 +67,22 @@ pub fn route_permission(subject: &str, method: &Method) -> String {
         .any(|read| method.as_str().eq_ignore_ascii_case(read.as_str()));
     let verb = if reads { READ } else { WRITE };
     format!("{subject}:{verb}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::permission_satisfies;
+
+    #[test]
+    fn malformed_permissions_are_inert() {
+        for token in ["", "reports", ":read", "reports:", "*:read", "*:*"] {
+            assert!(!permission_satisfies(token, &["*", token]), "{token}");
+            assert!(!permission_satisfies("reports:*", &[token]), "{token}");
+        }
+        assert!(permission_satisfies("reports:*", &["reports:read:detail"]));
+        assert!(!permission_satisfies(
+            "reports:read:detail",
+            &["reports:read"]
+        ));
+    }
 }
