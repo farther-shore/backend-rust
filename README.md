@@ -1,5 +1,8 @@
 # Farther Shore Backend SDK for Rust
 
+> [!WARNING]
+> **Currently broken — not suitable for production use yet.** This SDK has not yet been updated for Farther Shore's platform signatures v2 cutover and will reject live gateway requests and webhooks. Use [`@farthershore/backend`](https://www.npmjs.com/package/@farthershore/backend) (`0.32.0+`) for production backends until v2 support lands here.
+
 [![Crates.io](https://img.shields.io/crates/v/farthershore-backend.svg)](https://crates.io/crates/farthershore-backend)
 [![Documentation](https://docs.rs/farthershore-backend/badge.svg)](https://docs.rs/farthershore-backend)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
