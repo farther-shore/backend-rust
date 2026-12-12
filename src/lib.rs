@@ -84,21 +84,31 @@
 //! `native-tls` for the system TLS library, or disable default features and
 //! pass your own [`HttpClient`] to [`ClientBuilder::http_client`].
 
+mod analytics_id;
+mod analytics_json;
 mod claims;
 mod client;
 mod context;
+#[doc(hidden)]
+pub mod costs;
 mod error;
+#[doc(hidden)]
+pub mod events;
 mod http_client;
 pub mod integration;
 mod names;
 mod nonce;
 mod permissions;
 mod platform;
+mod reporter_phase;
 mod request;
+mod request_analytics;
 mod shared;
 mod usage;
+mod usage_totals;
 mod verify;
 mod vocabulary;
+mod warning;
 mod webhook_envelope;
 mod webhook_receiver;
 mod webhook_types;
@@ -121,6 +131,8 @@ pub mod tower;
 pub use claims::{Principal, SignedContext, Subject};
 pub use client::{Client, ClientBuilder, Health};
 pub use context::{Caller, Context};
+#[doc(hidden)]
+pub use costs::{CostOptions, ProductCostError, ProductCostErrorCode, Quantities};
 pub use error::Error;
 pub use http::{Method, StatusCode};
 pub use http_client::{BoxError, HttpClient};
@@ -132,6 +144,17 @@ pub use usage::{BoxFuture, ReportError, ReportResult, ResponseLane, StreamMeter,
 pub use vocabulary::{
     CredentialKind, EnvironmentKind, ErrorCode, MemberVia, ReplayMode, SubjectKind, Transport,
     SECRET_KEY_ENV, WEBHOOK_PATH,
+};
+
+#[doc(hidden)]
+pub use vocabulary::{
+    PRODUCT_COST_BATCH_BYTES, PRODUCT_COST_BATCH_COUNT, PRODUCT_COST_CATEGORY_CHARS,
+    PRODUCT_COST_IN_BAND_BYTES, PRODUCT_COST_IN_BAND_COUNT, PRODUCT_COST_MODEL_CHARS,
+    PRODUCT_COST_PROVIDER_CHARS, PRODUCT_COST_QUANTITY_COUNT, PRODUCT_COST_QUANTITY_KEY_CHARS,
+    PRODUCT_COST_REQUEST_ID_CHARS, PRODUCT_EVENT_BATCH_BYTES, PRODUCT_EVENT_BATCH_COUNT,
+    PRODUCT_EVENT_IN_BAND_BYTES, PRODUCT_EVENT_IN_BAND_COUNT, PRODUCT_EVENT_NAME_CHARS,
+    PRODUCT_EVENT_PROPERTIES_BYTES, PRODUCT_EVENT_PROPERTY_KEY_CHARS,
+    PRODUCT_EVENT_PROPERTY_STRING_CHARS,
 };
 
 /// Compiles the README's examples as documentation tests.

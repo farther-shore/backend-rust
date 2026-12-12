@@ -34,3 +34,62 @@ pub(crate) const SCOPE_PRODUCTION: &str = "production";
 pub(crate) const SCOPE_NON_PRODUCTION: &str = "non-production";
 pub(crate) const SCOPE_KIND_PREFIX: &str = "kind:";
 pub(crate) const SCOPE_ENVIRONMENT_PREFIX: &str = "env:";
+
+pub(crate) const EVENTS_VERSION: u8 = 1;
+pub(crate) const EVENTS_PATH: &str = "/v1/events";
+pub(crate) const EVENTS_METHOD: http::Method = http::Method::POST;
+pub(crate) const EVENTS_KEY_ID: &str = "x-fs-events-key-id";
+pub(crate) const EVENTS_SIGNATURE: &str = "x-fs-events-signature";
+pub(crate) const CONTENT_TYPE: &str = "content-type";
+pub(crate) const JSON: &str = "application/json";
+pub(crate) const EVENTS_DOMAIN: &str = "farthershore:product-events:v1\n";
+pub(crate) const EVENT_ID_DOMAIN: &str = "farthershore:product-event-id:v1\n";
+pub(crate) const USAGE_SIGNING_INFO: &[u8] = b"fs-usage-signing-v1";
+pub(crate) const EVENT_BASE32: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+pub(crate) const COSTS_VERSION: u8 = 1;
+pub(crate) const COST_ID_DOMAIN: &str = "farthershore:product-cost-id:v1\n";
+pub(crate) const COST_WARNING: &str =
+    "analytics costs were not sent: use events::sign and events::send for responses without in-band usage";
+pub(crate) const COSTS: &str = "costs";
+pub(crate) const COSTS_VERSION_FIELD: &str = "costsVersion";
+pub(crate) const CATEGORY: &str = "category";
+pub(crate) const PROVIDER: &str = "provider";
+pub(crate) const MODEL: &str = "model";
+pub(crate) const QUANTITIES: &str = "quantities";
+pub(crate) const AMOUNT: &str = "amount";
+pub(crate) const CURRENCY: &str = "currency";
+pub(crate) const AT: &str = "at";
+pub(crate) const ID: &str = "id";
+pub(crate) const CUSTOMER: &str = "customer";
+pub(crate) const REQUEST_ID: &str = "requestId";
+pub(crate) const QUANTITIES_BASIS: &str = "quantities:";
+pub(crate) const EVENTS_VERSION_FIELD: &str = "eventsVersion";
+pub(crate) const EVENTS: &str = "events";
+pub(crate) const ISSUED_AT: &str = "issuedAt";
+pub(crate) const NAME: &str = "name";
+pub(crate) const PROPERTIES: &str = "properties";
+pub(crate) const ACCEPTED: &str = "accepted";
+pub(crate) const REJECTED: &str = "rejected";
+pub(crate) const QUARANTINED: &str = "quarantined";
+pub(crate) const INDEX: &str = "index";
+pub(crate) const CODE: &str = "code";
+pub(crate) const MESSAGE: &str = "message";
+
+/// A meter, measure or dimension key: 1-64 lowercase letters, digits or `_`.
+pub(crate) fn is_key(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// A dimension value: 1-128 letters, digits or `_ . : -`.
+pub(crate) fn is_dim_value(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+pub(crate) const EVENTS_WARNING: &str = "Analytics events were not sent: await tracking before headers close; pending events need in-band usage; use events::sign and events::send for responses without usage.";

@@ -16,7 +16,7 @@ use crate::nonce::{MemoryNonceStore, NonceStore, RefreshLimiter};
 use crate::platform::{ConfigCache, EnvironmentSelector};
 use crate::request::{Extracted, Headers, IncomingRequest};
 use crate::shared::{Shared, Warn};
-use crate::usage::{Deliver, ReportError, Reporter};
+use crate::usage::{Deliver, Reporter};
 use crate::verify;
 use crate::vocabulary::{ErrorCode, ReplayMode, SECRET_KEY_ENV};
 use crate::webhook_receiver::{self, SecretCache};
@@ -161,34 +161,23 @@ impl Client {
                 let shared = Arc::clone(&delivering);
                 let request_id = request_id.clone();
                 let subscription_id = subscription_id.clone();
-                let (done, outcome) = tokio::sync::oneshot::channel();
-                // Its own task: a caller that disconnects is still billed.
-                delivering.spawn(Box::pin(async move {
-                    let result = shared
+                Box::pin(async move {
+                    shared
                         .deliver_post_stream(
                             &request_id,
                             subscription_id.as_deref(),
                             measurements,
                             units,
                         )
-                        .await;
-                    let _ = done.send(result);
-                }));
-                Box::pin(async move {
-                    outcome.await.unwrap_or_else(|_| {
-                        Err(ReportError::not_recorded(
-                            "the runtime shut down before the usage was delivered",
-                        ))
-                    })
+                        .await
                 })
             });
-            let reporter = Arc::new(Reporter::new(
-                shared.secret_key.clone(),
-                method,
-                path,
-                lane,
-                deliver,
-            ));
+            let mut reporter =
+                Reporter::new(shared.secret_key.clone(), method, path, lane, deliver);
+            reporter.warn = Arc::clone(&shared.warn);
+            let spawning = Arc::clone(&shared);
+            reporter.spawn = Arc::new(move |future| spawning.spawn_warning(future));
+            let reporter = Arc::new(reporter);
             let undeclared = config
                 .metering
                 .post_stream_route_ids
@@ -322,6 +311,9 @@ impl ClientBuilder {
     /// Sets where the client writes warnings, such as a signed request for a
     /// route this backend does not serve. The default logs them at `warn`
     /// through the [`log`](https://docs.rs/log) facade, target `farthershore`.
+    ///
+    /// The function must not block: it runs on the task that delivers usage,
+    /// after the delivery outcome has been published to every waiting report.
     pub fn on_warning(mut self, warn: impl Fn(&str) + Send + Sync + 'static) -> Self {
         self.warn = Some(Arc::new(warn));
         self

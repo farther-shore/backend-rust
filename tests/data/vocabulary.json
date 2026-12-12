@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "about": "The fixed words every backend SDK shares: error codes and their HTTP statuses, the typed value sets, and the one environment variable an SDK may read. Each SDK defines every value below once, as a typed constant or enum member, in the files scripts/check-backend-sdk-parity.mjs names for it, and a test in each SDK compares its constants with this file. Names use each language's casing: ErrorCode.MISSING_SIGNATURE in TypeScript and Python, ErrorCodeMissingSignature in Go, ErrorCode::MissingSignature in Rust.",
+  "about": "The fixed words every backend SDK shares: error codes and their HTTP statuses, the typed value sets, separate non-HTTP analytics error types, and the one environment variable an SDK may read. Each SDK defines every value below once, as a typed constant or enum member, in the files scripts/check-backend-sdk-parity.mjs names for it, and a test in each SDK compares its constants with this file. Names use each language's casing: ErrorCode.MISSING_SIGNATURE in TypeScript and Python, ErrorCodeMissingSignature in Go, ErrorCode::MissingSignature in Rust.",
   "errorCodes": {
     "refusal": {
       "about": "Answers to a request that is refused before or by the handler. The body is {\"error\": \"<code>\"} plus the error's scalar details.",
@@ -158,5 +158,61 @@
   },
   "paths": {
     "WEBHOOK": "/_fs/webhooks"
+  },
+  "analyticsErrorCodes": {
+    "ProductEventErrorCode": {
+      "about": "Typed product analytics validation and batch delivery errors. Never an HTTP answer; distinct from ErrorCode.",
+      "values": {
+        "INVALID_EVENT_ID": "invalid_event_id",
+        "INVALID_EVENT_NAME": "invalid_event_name",
+        "INVALID_EVENT_PROPERTY": "invalid_event_property",
+        "INVALID_EVENT_TIME": "invalid_event_time",
+        "TOO_MANY_EVENTS": "too_many_events",
+        "EVENTS_TOO_LARGE": "events_too_large",
+        "MISSING_CUSTOMER": "missing_customer",
+        "INVALID_SIGNATURE": "invalid_signature",
+        "INVALID_BATCH": "invalid_batch"
+      }
+    },
+    "ProductCostErrorCode": {
+      "about": "Typed product analytics validation and batch delivery errors. Never an HTTP answer; distinct from ErrorCode.",
+      "values": {
+        "INVALID_SIGNATURE": "invalid_signature",
+        "INVALID_COST_CATEGORY": "invalid_cost_category",
+        "INVALID_COST_QUANTITY": "invalid_cost_quantity",
+        "INVALID_COST_AMOUNT": "invalid_cost_amount",
+        "INVALID_COST_CURRENCY": "invalid_cost_currency",
+        "TOO_MANY_COSTS": "too_many_costs",
+        "COSTS_TOO_LARGE": "costs_too_large",
+        "INVALID_COST_ID": "invalid_event_id",
+        "INVALID_COST_TIME": "invalid_event_time",
+        "MISSING_CUSTOMER": "missing_customer",
+        "INVALID_BATCH": "invalid_batch"
+      }
+    }
+  },
+  "analyticsLimits": {
+    "productEvents": {
+      "inBandCount": 20,
+      "inBandBytes": 8192,
+      "batchCount": 500,
+      "batchBytes": 262144,
+      "nameChars": 64,
+      "propertyKeyChars": 128,
+      "propertyStringChars": 256,
+      "propertiesBytes": 2048
+    },
+    "productCosts": {
+      "inBandCount": 20,
+      "inBandBytes": 4096,
+      "batchCount": 500,
+      "batchBytes": 262144,
+      "categoryChars": 64,
+      "providerChars": 128,
+      "modelChars": 128,
+      "quantityKeyChars": 64,
+      "quantityCount": 4,
+      "requestIdChars": 128
+    }
   }
 }

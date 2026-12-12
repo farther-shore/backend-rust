@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "about": "Keys every backend SDK and Core derive from a secret key, which never travels. keyId = SHA-256 hex of the UTF-8 secret (the edge's existing index). Each key = HKDF-SHA256(ikm = UTF-8 secret, salt = empty, info, 32 bytes). usageSigningSeed is an Ed25519 seed; usageSigningPublicKey is its raw public key in base64url, which Core stores and the edge uses to verify the backend's usage reports. The secrets below are test values.",
+  "info": {
+    "usageSigning": "fs-usage-signing-v1"
+  },
+  "vectors": [
+    {
+      "secret": "fsrt_test_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "keyId": "8ea414cbb0f8fa9e8fef1b84290f42b85c0f1d26da4faf264efce43f82305cc3",
+      "usageSigningSeed": "a1d6d03d73e5f2eb32c8b711f940a8513866f0436a10fbd289acc35e2c725573",
+      "usageSigningPublicKey": "rwmjbn9xuIezlNHOEPjnC2hotivo6VGgd7fFGVzpAVQ"
+    },
+    {
+      "secret": "fsrt_live___79_Pv6-fj39vX08_Lx8O_u7ezr6uno5-bl5OPi4eA",
+      "keyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "usageSigningSeed": "45d0c070c04d272569796276a44846c14dc7b9056b229bb9f48da869f10fb163",
+      "usageSigningPublicKey": "AMyjCToiNaNmGNao8C0R7hFb2Dv87h-GIzFbNY8gzH4"
+    },
+    {
+      "secret": "fsrt_test_WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
+      "keyId": "f07b0af65d5087f1c2608c2ac338ecf7ecda912b8e9547d5474a47210d894d12",
+      "usageSigningSeed": "df086769458734a88bf94438cd83c8288b4314981f8123fcfefcda5a1b3e7db9",
+      "usageSigningPublicKey": "fFHTfEosx9MY6fxuA8QrwMEf4NxXW1cqovRMejfoGio"
+    }
+  ]
+}

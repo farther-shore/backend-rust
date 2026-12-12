@@ -4,7 +4,11 @@ Every notable change to `farthershore-backend`. The crate follows
 [semantic versioning](https://semver.org); before 1.0, a minor release may
 break the API, and each break is listed here.
 
-## Unreleased
+## [Unreleased]
+
+## [0.3.0] - 2026-12-11
+
+- Post-stream usage delivery continues when you drop the report future. A terminal delivery failure sends one warning to `on_warning`.
 
 ## 0.2.2
 

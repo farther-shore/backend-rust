@@ -262,3 +262,14 @@ pub(crate) fn secret_key_is_valid(key: &str) -> bool {
 pub(crate) fn secret_key_prefixes() -> String {
     SECRET_KEY_PREFIXES.join(" or ")
 }
+
+/// A boxed, sendable future: what [`HttpClient`](crate::HttpClient),
+/// [`NonceStore`](crate::NonceStore) and
+/// [`WebhookStore`](crate::webhooks::WebhookStore) methods return.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

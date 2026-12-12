@@ -16,8 +16,8 @@ use http::StatusCode;
 use crate::error::Error;
 use crate::http_client::{age, Api, Clock, PlatformError};
 use crate::names;
-use crate::usage::lock;
 use crate::vocabulary::{EnvironmentKind, ErrorCode, SECRET_KEY_ENV};
+use crate::wire::lock;
 use crate::wire::{self, Jwk};
 
 const BOOTSTRAP_DEADLINE: Duration = Duration::from_secs(10);

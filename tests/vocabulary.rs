@@ -172,3 +172,61 @@ fn the_readme_lists_every_error_code_with_its_status() {
         );
     }
 }
+
+#[test]
+fn analytics_errors_match() {
+    use farthershore_backend::{events::ProductEventErrorCode, ProductCostErrorCode};
+    let vocabulary = vocabulary();
+    for (name, ours) in [
+        (
+            "ProductEventErrorCode",
+            names(ProductEventErrorCode::ALL, ProductEventErrorCode::as_str),
+        ),
+        (
+            "ProductCostErrorCode",
+            names(ProductCostErrorCode::ALL, ProductCostErrorCode::as_str),
+        ),
+    ] {
+        let expected: BTreeSet<String> = vocabulary["analyticsErrorCodes"][name]["values"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ours, expected, "{name} differs from the shared inventory");
+    }
+}
+
+#[test]
+fn analytics_limits_match_shared_vocabulary() {
+    use farthershore_backend::*;
+    let expected = vocabulary();
+    assert_eq!(
+        expected["analyticsLimits"]["productEvents"],
+        serde_json::json!({
+            "inBandCount": PRODUCT_EVENT_IN_BAND_COUNT,
+            "inBandBytes": PRODUCT_EVENT_IN_BAND_BYTES,
+            "batchCount": PRODUCT_EVENT_BATCH_COUNT,
+            "batchBytes": PRODUCT_EVENT_BATCH_BYTES,
+            "nameChars": PRODUCT_EVENT_NAME_CHARS,
+            "propertyKeyChars": PRODUCT_EVENT_PROPERTY_KEY_CHARS,
+            "propertyStringChars": PRODUCT_EVENT_PROPERTY_STRING_CHARS,
+            "propertiesBytes": PRODUCT_EVENT_PROPERTIES_BYTES,
+        })
+    );
+    assert_eq!(
+        expected["analyticsLimits"]["productCosts"],
+        serde_json::json!({
+            "inBandCount": PRODUCT_COST_IN_BAND_COUNT,
+            "inBandBytes": PRODUCT_COST_IN_BAND_BYTES,
+            "batchCount": PRODUCT_COST_BATCH_COUNT,
+            "batchBytes": PRODUCT_COST_BATCH_BYTES,
+            "categoryChars": PRODUCT_COST_CATEGORY_CHARS,
+            "providerChars": PRODUCT_COST_PROVIDER_CHARS,
+            "modelChars": PRODUCT_COST_MODEL_CHARS,
+            "quantityKeyChars": PRODUCT_COST_QUANTITY_KEY_CHARS,
+            "quantityCount": PRODUCT_COST_QUANTITY_COUNT,
+            "requestIdChars": PRODUCT_COST_REQUEST_ID_CHARS,
+        })
+    );
+}

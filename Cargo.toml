@@ -1,6 +1,6 @@
 [package]
 name = "farthershore-backend"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Farther Shore backend SDK: verify gateway-signed requests, read the caller, report usage."
@@ -27,7 +27,7 @@ http = "1"
 httpdate = "1"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 actix-web = { version = "4.9", default-features = false, optional = true }

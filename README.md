@@ -464,16 +464,16 @@ fn client(secret_key: String) -> Result<Client, farthershore_backend::Error> {
 }
 ```
 
-| `ClientBuilder` method | Type                                            | Default                                        | Purpose                                                    |
-| ---------------------- | ----------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------- |
-| `secret_key`           | `impl Into<String>`                             | the `FS_SECRET_KEY` environment variable       | Your business's secret key: `fsrt_live_…` or `fsrt_test_…` |
-| `api_url`              | `impl Into<String>`                             | the production Farther Shore API               | The API base URL, for a non-production platform            |
-| `http_client`          | `impl HttpClient`                               | a new `reqwest::Client`                        | The client used to call the Farther Shore API              |
-| `nonce_store`          | `impl NonceStore`                               | `MemoryNonceStore`: 1,000,000 ids              | Where accepted request ids are remembered                  |
-| `environments`         | `impl IntoIterator<Item = EnvironmentSelector>` | every environment the key serves               | Narrows the environments this client serves                |
-| `webhooks`             | `Webhooks`                                      | no handlers                                    | Handlers for platform webhooks                             |
-| `on_warning`           | `impl Fn(&str)`                                 | the `log` crate, `warn`, target `farthershore` | Where warnings are written                                 |
-| `instance_id`          | `impl Into<String>`                             | none                                           | Names this process in the health it reports                |
+| `ClientBuilder` method | Type                                            | Default                                        | Purpose                                                                         |
+| ---------------------- | ----------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------- |
+| `secret_key`           | `impl Into<String>`                             | the `FS_SECRET_KEY` environment variable       | Your business's secret key: `fsrt_live_…` or `fsrt_test_…`                      |
+| `api_url`              | `impl Into<String>`                             | the production Farther Shore API               | The API base URL, for a non-production platform                                 |
+| `http_client`          | `impl HttpClient`                               | a new `reqwest::Client`                        | The client used to call the Farther Shore API                                   |
+| `nonce_store`          | `impl NonceStore`                               | `MemoryNonceStore`: 1,000,000 ids              | Where accepted request ids are remembered                                       |
+| `environments`         | `impl IntoIterator<Item = EnvironmentSelector>` | every environment the key serves               | Narrows the environments this client serves                                     |
+| `webhooks`             | `Webhooks`                                      | no handlers                                    | Handlers for platform webhooks                                                  |
+| `on_warning`           | `impl Fn(&str)`                                 | the `log` crate, `warn`, target `farthershore` | Where warnings are written; must not block (it runs on the usage delivery task) |
+| `instance_id`          | `impl Into<String>`                             | none                                           | Names this process in the health it reports                                     |
 
 `EnvironmentSelector::Production`, `EnvironmentSelector::Preview(slug_or_id)`
 and `EnvironmentSelector::AllPreviews` only narrow: they never admit an
@@ -753,6 +753,12 @@ each process with `instance_id`. On SIGTERM, stop the server first so requests
 in flight finish, then call `fs.shutdown().await`, which waits for responses
 still open and usage still being delivered. It has no deadline of its own:
 wrap it in `tokio::time::timeout` shorter than your host's grace period.
+A terminal post-stream usage delivery failure emits one warning through the
+configured `on_warning` sink (by default, the `log` facade with target
+`farthershore`), even if every report future was dropped.
+The warning names the lane and error code without logging request bodies or keys.
+Automatic stream completion does not log that delivery failure again; failures
+before delivery emit `stream usage was not recorded: <code>` without error text.
 
 ## Versioning and support
 

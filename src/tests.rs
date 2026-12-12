@@ -1545,7 +1545,10 @@ async fn usage_that_cannot_ride_the_response_head_is_logged_not_dropped_silently
         .unwrap();
     guard.settle_complete().await;
     assert_eq!(lock(&warnings).len(), 1, "{:?}", lock(&warnings));
-    assert!(lock(&warnings)[0].contains(verified.request_id()));
+    assert_eq!(
+        lock(&warnings)[0],
+        "stream usage was not recorded: not_recorded"
+    );
 }
 
 #[tokio::test]
@@ -3051,4 +3054,320 @@ mod vectors {
             );
         }
     }
+}
+
+// Poll exactly once without giving the executor a turn.
+pub(crate) fn poll_report_once<F: std::future::Future>(future: std::pin::Pin<&mut F>) {
+    let waker = std::task::Waker::noop();
+    assert!(future
+        .poll(&mut std::task::Context::from_waker(waker))
+        .is_pending());
+}
+
+#[tokio::test]
+async fn dropped_late_context_report_still_delivers_after_finish() {
+    let platform = Platform::new();
+    let fs = platform.client();
+    let (ctx, lane) = verified_with_lane(&platform, &fs).await;
+    assert!(lane.close().is_empty());
+    ctx.finish();
+    let mut report = Box::pin(ctx.report(Usage::meter("calls").value("calls", 7)));
+    poll_report_once(report.as_mut());
+    drop(report);
+    fs.shutdown().await;
+    let reports = platform.reports();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].usage["calls"]["calls"], 7);
+    assert_eq!(
+        platform
+            .calls()
+            .iter()
+            .filter(|call| **call == EVENTS)
+            .count(),
+        1
+    );
+}
+
+struct GatedUsage {
+    platform: Platform,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    fail: bool,
+}
+
+impl HttpClient for GatedUsage {
+    fn send(
+        &self,
+        request: http::Request<Bytes>,
+    ) -> BoxFuture<'_, Result<http::Response<Bytes>, BoxError>> {
+        Box::pin(async move {
+            if request.uri().path() == "/v1/metering/events" {
+                self.started.notify_one();
+                self.release.notified().await;
+                if self.fail {
+                    return Ok(http::Response::builder()
+                        .status(400)
+                        .body(Bytes::new())
+                        .unwrap());
+                }
+            }
+            self.platform.send(request).await
+        })
+    }
+}
+
+async fn joined_late_reports(cancel_first: bool, fail: bool) {
+    let platform = Platform::new();
+    let transport = Arc::new(GatedUsage {
+        platform: platform.clone(),
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        fail,
+    });
+    let fs = platform
+        .client_builder()
+        .http_client(transport.clone())
+        .build()
+        .unwrap();
+    let (ctx, lane) = verified_with_lane(&platform, &fs).await;
+    assert!(lane.close().is_empty());
+    ctx.finish();
+    let mut first = Box::pin(ctx.report(Usage::meter("tokens").value("tokens", 1)));
+    let mut joined = Box::pin(ctx.report(Usage::meter("calls").value("calls", 2)));
+    poll_report_once(first.as_mut());
+    poll_report_once(joined.as_mut());
+    transport.started.notified().await;
+    if cancel_first {
+        drop(first);
+        transport.release.notify_one();
+        assert!(joined.await.is_ok());
+    } else {
+        transport.release.notify_one();
+        let first = first.await;
+        let joined = joined.await;
+        assert!(first.is_err());
+        assert_eq!(first, joined);
+    }
+    fs.shutdown().await;
+    if !fail {
+        let reports = platform.reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].usage["calls"]["calls"], 2);
+        assert_eq!(reports[0].usage["tokens"]["tokens"], 1);
+        assert_eq!(
+            platform
+                .calls()
+                .iter()
+                .filter(|call| **call == EVENTS)
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_first_late_context_report_preserves_joined_success() {
+    joined_late_reports(true, false).await;
+}
+
+#[tokio::test]
+async fn late_context_reports_share_delivery_error() {
+    joined_late_reports(false, true).await;
+}
+
+thread_local! {
+    static DELIVERY_WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct DeliveryLogger;
+impl log::Log for DeliveryLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() == log::Level::Warn && metadata.target() == "farthershore"
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            DELIVERY_WARNINGS
+                .with(|warnings| warnings.borrow_mut().push(record.args().to_string()));
+        }
+    }
+    fn flush(&self) {}
+}
+
+#[tokio::test]
+async fn abandoned_post_stream_batch_warns_once_on_terminal_failure() {
+    for failures in [0, 1, 10] {
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&warnings);
+        let platform = Platform::new();
+        let mut builder = platform
+            .client_builder()
+            .on_warning(move |message| lock(&sink).push(message.to_owned()));
+        builder.retry_delays = Some(vec![Duration::ZERO; 3]);
+        let fs = builder.build().unwrap();
+        let (ctx, lane) = verified_with_lane(&platform, &fs).await;
+        assert!(lane.close().is_empty());
+        ctx.finish();
+        // A permanent rejection and an exhausted retry sequence both finish
+        // after every report future has been dropped.
+        if failures == 1 {
+            platform.fail_next(EVENTS, 1, StatusCode::BAD_REQUEST);
+        } else {
+            platform.fail_next_reports(failures);
+        }
+        let mut first = Box::pin(ctx.report(Usage::meter("calls").value("calls", 1)));
+        let mut joined = Box::pin(ctx.report(Usage::meter("tokens").value("tokens", 2)));
+        poll_report_once(first.as_mut());
+        poll_report_once(joined.as_mut());
+        drop(first);
+        drop(joined);
+        fs.shutdown().await;
+        let warnings = lock(&warnings).clone();
+        let expected = match failures {
+            0 => vec![],
+            1 => vec!["post_stream usage delivery failed: unavailable".to_owned()],
+            _ => vec!["post_stream usage delivery failed: unavailable".to_owned()],
+        };
+        assert_eq!(warnings, expected);
+        assert_eq!(calls(&platform, EVENTS), if failures == 10 { 4 } else { 1 });
+    }
+}
+
+fn init_delivery_logger() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        log::set_logger(&DeliveryLogger).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+}
+
+async fn automatic_stream_finish_case(failures: usize) {
+    use crate::integration::ResponseGuard;
+    init_delivery_logger();
+    for failures in [failures] {
+        DELIVERY_WARNINGS.with(|warnings| warnings.borrow_mut().clear());
+        let platform = Platform::new();
+        let mut builder = platform
+            .client_builder()
+            .on_warning(|message| log::warn!(target: "farthershore", "{message}"));
+        builder.retry_delays = Some(vec![Duration::ZERO; 3]);
+        let fs = builder.build().unwrap();
+        let (ctx, _) = verified_with_lane(&platform, &fs).await;
+        let guard = ResponseGuard::new(&ctx);
+        ctx.meter_stream()
+            .add(Usage::meter("calls").value("calls", 1))
+            .unwrap();
+        assert!(guard.headers().is_empty());
+        if failures == 1 {
+            platform.fail_next(EVENTS, 1, StatusCode::BAD_REQUEST);
+        } else {
+            platform.fail_next_reports(failures);
+        }
+        drop(guard);
+        fs.shutdown().await;
+        let warnings = DELIVERY_WARNINGS.with(|warnings| warnings.borrow().clone());
+        assert_eq!(
+            warnings,
+            if failures == 0 {
+                vec![]
+            } else {
+                vec!["post_stream usage delivery failed: unavailable".to_owned()]
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn automatic_stream_finish_validation_warns_once_code_only() {
+    use crate::integration::ResponseGuard;
+    init_delivery_logger();
+    DELIVERY_WARNINGS.with(|warnings| warnings.borrow_mut().clear());
+    let platform = Platform::new();
+    let fs = platform
+        .client_builder()
+        .on_warning(|message| log::warn!(target: "farthershore", "{message}"))
+        .build()
+        .unwrap();
+    let (ctx, _) = verified_with_lane(&platform, &fs).await;
+    let guard = ResponseGuard::new(&ctx);
+    for index in 0..51 {
+        ctx.meter_stream()
+            .add(Usage::meter(format!("m{index}")).value("calls", 1))
+            .unwrap();
+    }
+    assert!(guard.headers().is_empty());
+    drop(guard);
+    fs.shutdown().await;
+    assert_eq!(
+        DELIVERY_WARNINGS.with(|warnings| warnings.borrow().clone()),
+        vec!["stream usage was not recorded: invalid_meter_value"]
+    );
+    assert_eq!(calls(&platform, EVENTS), 0);
+}
+
+#[tokio::test]
+async fn automatic_stream_finish_rejection_warns_once_code_only() {
+    automatic_stream_finish_case(1).await;
+}
+#[tokio::test]
+async fn automatic_stream_finish_retry_exhaustion_warns_once_code_only() {
+    automatic_stream_finish_case(10).await;
+}
+#[tokio::test]
+async fn automatic_stream_finish_success_does_not_warn() {
+    automatic_stream_finish_case(0).await;
+}
+
+#[tokio::test]
+async fn panicking_warning_preserves_response_guard_abandoned_usage() {
+    use crate::integration::ResponseGuard;
+    let platform = Platform::new();
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let sink = Arc::clone(&warnings);
+    let fs = platform
+        .client_builder()
+        .on_warning(move |_| {
+            sink.fetch_add(1, Ordering::SeqCst);
+            panic!("builder warning");
+        })
+        .build()
+        .unwrap();
+    let (ctx, _) = verified_with_lane(&platform, &fs).await;
+    let guard = ResponseGuard::new(&ctx);
+    ctx.track("pending", None).unwrap();
+    ctx.report(Usage::meter("calls").value("calls", 1))
+        .await
+        .unwrap();
+    // Ensure analytics are pending when the stamped usage is abandoned.
+    drop(guard);
+    fs.shutdown().await;
+    assert_eq!(warnings.load(Ordering::SeqCst), 1);
+    assert_eq!(platform.reports().len(), 1);
+    assert_eq!(platform.reports()[0].usage["calls"]["calls"], 1);
+}
+
+#[tokio::test]
+async fn panicking_warning_preserves_stream_finish_submission() {
+    let platform = Platform::new();
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let sink = Arc::clone(&warnings);
+    let fs = platform
+        .client_builder()
+        .on_warning(move |_| {
+            sink.fetch_add(1, Ordering::SeqCst);
+            panic!("builder warning");
+        })
+        .build()
+        .unwrap();
+    let (ctx, lane) = verified_with_lane(&platform, &fs).await;
+    ctx.track("pending", None).unwrap();
+    ctx.meter_stream()
+        .add(Usage::meter("calls").value("calls", 1))
+        .unwrap();
+    assert!(lane.close_unsent());
+    ctx.finish();
+    ctx.finish();
+    fs.shutdown().await;
+    assert_eq!(warnings.load(Ordering::SeqCst), 1);
+    assert_eq!(platform.reports().len(), 1);
+    assert_eq!(platform.reports()[0].usage["calls"]["calls"], 1);
 }

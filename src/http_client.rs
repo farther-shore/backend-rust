@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use http::{Request, Response};
 
-use crate::usage::BoxFuture;
+use crate::wire::BoxFuture;
 
 /// A boxed error from an [`HttpClient`] or a [`NonceStore`](crate::NonceStore).
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;

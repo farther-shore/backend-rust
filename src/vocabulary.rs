@@ -372,3 +372,133 @@ value_set! {
         WebhookTest => "webhook.test",
     }
 }
+
+pub(crate) fn is_event_error(code: &str) -> bool {
+    ProductEventErrorCode::parse(code).is_some()
+}
+value_set! {
+    /// Contract failure codes for analytics input and delivery.
+    pub enum ProductEventErrorCode {
+        /// Invalid event identifier.
+        InvalidEventId => "invalid_event_id",
+        /// Invalid event name.
+        InvalidEventName => "invalid_event_name",
+        /// Invalid flat properties.
+        InvalidEventProperty => "invalid_event_property",
+        /// Invalid epoch milliseconds.
+        InvalidEventTime => "invalid_event_time",
+        /// Too many events.
+        TooManyEvents => "too_many_events",
+        /// Serialized events exceed the byte budget.
+        EventsTooLarge => "events_too_large",
+        /// Missing customer.
+        MissingCustomer => "missing_customer",
+        /// Invalid signature.
+        InvalidSignature => "invalid_signature",
+        /// Invalid batch or acceptance response.
+        InvalidBatch => "invalid_batch",
+    }
+}
+
+/// Pricing basis for a builder-reported amount.
+pub const COST_PRICING_REPORTED: &str = "reported";
+
+value_set! {
+    /// Contract failure codes for cost statements.
+    pub enum ProductCostErrorCode {
+        /// Invalid ULID-shaped identifier.
+        InvalidCostId => "invalid_event_id",
+        /// Invalid dotted category.
+        InvalidCostCategory => "invalid_cost_category",
+        /// Invalid named quantities.
+        InvalidCostQuantity => "invalid_cost_quantity",
+        /// Invalid decimal or unsafe micros.
+        InvalidCostAmount => "invalid_cost_amount",
+        /// Missing or invalid currency.
+        InvalidCostCurrency => "invalid_cost_currency",
+        /// Invalid epoch milliseconds.
+        InvalidCostTime => "invalid_event_time",
+        /// Cost count exceeds the limit.
+        TooManyCosts => "too_many_costs",
+        /// Serialized costs exceed the limit.
+        CostsTooLarge => "costs_too_large",
+        /// Missing batch customer.
+        MissingCustomer => "missing_customer",
+        /// Invalid signature.
+        InvalidSignature => "invalid_signature",
+        /// Invalid batch or response.
+        InvalidBatch => "invalid_batch",
+    }
+}
+
+macro_rules! analytics_serde {
+    ($name:ident) => {
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+                Self::parse(&value).ok_or_else(|| serde::de::Error::custom("unknown wire value"))
+            }
+        }
+    };
+}
+analytics_serde!(ProductEventErrorCode);
+analytics_serde!(ProductCostErrorCode);
+
+/// Shared analytics limit: inBandCount.
+pub const PRODUCT_EVENT_IN_BAND_COUNT: usize = 20;
+
+/// Shared analytics limit: inBandBytes.
+pub const PRODUCT_EVENT_IN_BAND_BYTES: usize = 8192;
+
+/// Shared analytics limit: batchCount.
+pub const PRODUCT_EVENT_BATCH_COUNT: usize = 500;
+
+/// Shared analytics limit: batchBytes.
+pub const PRODUCT_EVENT_BATCH_BYTES: usize = 262144;
+
+/// Shared analytics limit: nameChars.
+pub const PRODUCT_EVENT_NAME_CHARS: usize = 64;
+
+/// Shared analytics limit: propertyKeyChars.
+pub const PRODUCT_EVENT_PROPERTY_KEY_CHARS: usize = 128;
+
+/// Shared analytics limit: propertyStringChars.
+pub const PRODUCT_EVENT_PROPERTY_STRING_CHARS: usize = 256;
+
+/// Shared analytics limit: propertiesBytes.
+pub const PRODUCT_EVENT_PROPERTIES_BYTES: usize = 2048;
+
+/// Shared analytics limit: inBandCount.
+pub const PRODUCT_COST_IN_BAND_COUNT: usize = 20;
+
+/// Shared analytics limit: inBandBytes.
+pub const PRODUCT_COST_IN_BAND_BYTES: usize = 4096;
+
+/// Shared analytics limit: batchCount.
+pub const PRODUCT_COST_BATCH_COUNT: usize = 500;
+
+/// Shared analytics limit: batchBytes.
+pub const PRODUCT_COST_BATCH_BYTES: usize = 262144;
+
+/// Shared analytics limit: categoryChars.
+pub const PRODUCT_COST_CATEGORY_CHARS: usize = 64;
+
+/// Shared analytics limit: providerChars.
+pub const PRODUCT_COST_PROVIDER_CHARS: usize = 128;
+
+/// Shared analytics limit: modelChars.
+pub const PRODUCT_COST_MODEL_CHARS: usize = 128;
+
+/// Shared analytics limit: quantityKeyChars.
+pub const PRODUCT_COST_QUANTITY_KEY_CHARS: usize = 64;
+
+/// Shared analytics limit: quantityCount.
+pub const PRODUCT_COST_QUANTITY_COUNT: usize = 4;
+
+/// Shared analytics limit: requestIdChars.
+pub const PRODUCT_COST_REQUEST_ID_CHARS: usize = 128;

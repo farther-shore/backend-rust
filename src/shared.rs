@@ -20,7 +20,7 @@ const HEALTH_DEADLINE: Duration = Duration::from_secs(5);
 const POST_STREAM_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 
-pub(crate) type Warn = Arc<dyn Fn(&str) + Send + Sync>;
+pub(crate) use crate::usage::Warn;
 
 /// Everything one client owns, shared by its clones and by every request it
 /// verifies.
@@ -64,7 +64,7 @@ impl Shared {
     }
 
     pub(crate) fn warn(&self, message: &str) {
-        (self.warn)(message);
+        crate::usage::safe_warn(&self.warn, message);
     }
 
     pub(crate) fn key_cache(&self, config: &Config) -> &KeyCache {
@@ -96,6 +96,30 @@ impl Shared {
         handle.spawn(async move {
             let _pending = pending;
             future.await;
+        });
+    }
+
+    /// Publish the outcome and end shutdown accounting before builder logging.
+    pub(crate) fn spawn_warning(
+        self: &Arc<Self>,
+        future: BoxFuture<'static, crate::usage::WarningOutcome>,
+    ) {
+        let Some(handle) = self
+            .runtime
+            .get()
+            .cloned()
+            .or_else(|| Handle::try_current().ok())
+        else {
+            self.warn("background work could not start: no Tokio runtime is running");
+            return;
+        };
+        let pending = Pending::new(self);
+        handle.spawn(async move {
+            let warning = future.await;
+            drop(pending);
+            if let Some((warn, warning)) = warning {
+                crate::usage::safe_warn(&warn, &warning);
+            }
         });
     }
 
@@ -282,4 +306,28 @@ fn new_nonce() -> String {
         &hex[16..20],
         &hex[20..32]
     )
+}
+
+impl std::fmt::Display for ReportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid { code, message } => write!(f, "farthershore: {code}: {message}"),
+            Self::NotRecorded { reason, .. } => {
+                write!(f, "farthershore: usage not recorded: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReportError {}
+
+/// Usage that could not be recorded becomes a 500 `internal_error`, so a
+/// handler can use `?` on [`Context::report`](crate::Context::report). The
+/// reason is kept in [`Error::message`] and as the error's source, and is
+/// never sent to the caller.
+impl From<ReportError> for Error {
+    fn from(error: ReportError) -> Self {
+        Error::new(ErrorCode::InternalError, error.to_string())
+            .caused_by(std::sync::Arc::new(error))
+    }
 }

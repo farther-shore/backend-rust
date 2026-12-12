@@ -3,8 +3,8 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use crate::http_client::{BoxError, Clock};
-use crate::usage::{lock, BoxFuture};
 use crate::wire;
+use crate::wire::{lock, BoxFuture};
 
 /// Remembers accepted request ids so a replayed request is refused.
 ///

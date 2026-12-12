@@ -47,6 +47,8 @@ impl Context {
         reporter: Arc<Reporter>,
         stream_warning: Option<&'static str>,
     ) -> Self {
+        reporter.configure_events(Arc::clone(&shared.warn));
+        reporter.configure_costs(Arc::clone(&shared.warn));
         Self(Arc::new(Inner {
             verified,
             shared,
@@ -237,6 +239,38 @@ impl Context {
         self.0.reporter.report(usage.into_iter().collect()).await
     }
 
+    /// Reports your own cost statement for unit economics, never billing.
+    #[doc(hidden)]
+    pub fn cost(
+        &self,
+        category: &str,
+        options: crate::costs::CostOptions,
+    ) -> Result<(), crate::costs::ProductCostError> {
+        self.0.reporter.cost(category, options)
+    }
+
+    /// Tracks analytics with flat properties. Never records billable usage.
+    #[doc(hidden)]
+    pub fn track(
+        &self,
+        name: &str,
+        properties: Option<crate::events::Properties>,
+    ) -> Result<(), crate::events::ProductEventError> {
+        self.track_with_options(name, properties, crate::events::TrackOptions::default())
+    }
+    /// Tracks analytics with an explicit timestamp or deduplication key.
+    #[doc(hidden)]
+    pub fn track_with_options(
+        &self,
+        name: &str,
+        properties: Option<crate::events::Properties>,
+        options: crate::events::TrackOptions,
+    ) -> Result<(), crate::events::ProductEventError> {
+        self.0
+            .reporter
+            .track(name, properties.map(serde_json::Value::Object), options)
+    }
+
     /// The meter for a response produced over time. Add to it as output is
     /// produced. When the response closes, the framework integration reports
     /// whatever was added and not yet reported, so a caller that disconnects
@@ -248,11 +282,6 @@ impl Context {
         if let Some(meter) = &*meter {
             return meter.clone();
         }
-        if let Some(warning) = self.0.stream_warning {
-            self.0
-                .shared
-                .warn(&format!("{warning} (route {})", self.route_id()));
-        }
         let shared = Arc::clone(&self.0.shared);
         let created = StreamMeter::new(
             Arc::clone(&self.0.reporter),
@@ -260,6 +289,12 @@ impl Context {
             self.0.stream_warning,
         );
         *meter = Some(created.clone());
+        drop(meter);
+        if let Some(warning) = self.0.stream_warning {
+            self.0
+                .shared
+                .warn(&format!("{warning} (route {})", self.route_id()));
+        }
         created
     }
 
@@ -280,12 +315,12 @@ impl Context {
             .as_ref()
             .is_none_or(|outcome| outcome.borrow().is_some());
         if settled && !self.0.reporter.has_abandoned() {
+            self.0.reporter.warn_events();
             return;
         }
-        let shared = Arc::clone(&self.0.shared);
         let reporter = Arc::clone(&self.0.reporter);
-        let request_id = self.request_id().to_owned();
-        self.0.shared.spawn(Box::pin(async move {
+        let warn = Arc::clone(&self.0.shared.warn);
+        self.0.shared.spawn_warning(Box::pin(async move {
             let mut failure = None;
             if let Some(outcome) = &mut outcome {
                 if let Ok(settled) = outcome.wait_for(Option::is_some).await {
@@ -293,14 +328,20 @@ impl Context {
                 }
             }
             if let Err(error) = reporter.deliver_abandoned().await {
-                failure = Some(error);
+                failure.get_or_insert(error);
             }
             if let Some(error) = failure {
-                shared.warn(&format!(
-                    "usage for request {request_id} was not recorded: {error}"
-                ));
+                if !reporter.delivery_logged(&error) {
+                    let code = match &error {
+                        ReportError::Invalid { code, .. } => code.as_str(),
+                        ReportError::NotRecorded { .. } => "not_recorded",
+                    };
+                    return Some((warn, format!("stream usage was not recorded: {code}")));
+                }
             }
+            None
         }));
+        self.0.reporter.warn_events();
     }
 
     /// Marks the response headers as never sent. See
@@ -334,10 +375,15 @@ impl Context {
             // meter is left open for when the response closes.
             if !meter.is_ended() && !meter.is_held_elsewhere(2) && self.0.reporter.headers_open() {
                 if let Err(error) = meter.end().await {
-                    self.0.shared.warn(&format!(
-                        "usage for request {} was not recorded: {error}",
-                        self.request_id()
-                    ));
+                    if !self.0.reporter.delivery_logged(&error) {
+                        let code = match &error {
+                            ReportError::Invalid { code, .. } => code.as_str(),
+                            ReportError::NotRecorded { .. } => "not_recorded",
+                        };
+                        self.0
+                            .shared
+                            .warn(&format!("stream usage was not recorded: {code}"));
+                    }
                 }
             }
         }

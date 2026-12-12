@@ -1,0 +1,996 @@
+{
+  "version": 1,
+  "about": "Language-neutral reporter transition sequences. usage/events/costs count header entries; deliveryAnalytics must always be zero. report_after_close starts a callback without awaiting the timer; post_stream_flush drains it. finish closes headers and emits lifecycle notifications; it does not finalize usage.",
+  "cases": [
+    {
+      "name": "R5-1 analytics-only no token",
+      "steps": [
+        {
+          "op": "track",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": ["events", "costs"]
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": ["events", "costs"]
+          }
+        }
+      ]
+    },
+    {
+      "name": "pending events and costs ride usage",
+      "steps": [
+        {
+          "op": "track",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "report_in_band",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 1,
+            "costs": 1,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "track",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 2,
+            "costs": 1,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 2,
+            "costs": 2,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "headers_close",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 2,
+            "costs": 2,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 2,
+            "costs": 2,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "R2-1 poststream never carries analytics",
+      "steps": [
+        {
+          "op": "track",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "headers_close",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "report_after_close",
+          "expected": {
+            "phase": "post_stream_pending",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "post_stream_flush",
+          "expected": {
+            "phase": "finalized",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 1,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "finalized",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 1,
+            "deliveryAnalytics": 0,
+            "warnings": ["events", "costs"]
+          }
+        }
+      ]
+    },
+    {
+      "name": "R4-1 events restamp preserves costs",
+      "steps": [
+        {
+          "op": "report_in_band",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 0,
+            "costs": 0,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 0,
+            "costs": 1,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "track",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 1,
+            "costs": 1,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 1,
+            "costs": 2,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "track",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 2,
+            "costs": 2,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 2,
+            "costs": 2,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "C2-1 atomic event stamp failure",
+      "steps": [
+        {
+          "op": "report_in_band",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 0,
+            "costs": 0,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "track",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 1,
+            "costs": 0,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "stamp_failure_next",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 1,
+            "costs": 0,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "track",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "invalid_batch",
+            "header": true,
+            "usage": 1,
+            "events": 1,
+            "costs": 0,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 1,
+            "costs": 1,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 1,
+            "costs": 1,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "atomic cost stamp failure",
+      "steps": [
+        {
+          "op": "report_in_band",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 0,
+            "costs": 0,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 0,
+            "costs": 1,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "stamp_failure_next",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 0,
+            "costs": 1,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "invalid_batch",
+            "header": true,
+            "usage": 1,
+            "events": 0,
+            "costs": 1,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "track",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 1,
+            "costs": 1,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 1,
+            "costs": 1,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "closed analytics typed errors",
+      "steps": [
+        {
+          "op": "headers_close",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "track",
+          "expected": {
+            "phase": "open",
+            "outcome": "invalid_batch",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "open",
+            "outcome": "invalid_batch",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "pending poststream rejects analytics",
+      "steps": [
+        {
+          "op": "report_after_close",
+          "expected": {
+            "phase": "post_stream_pending",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "track",
+          "expected": {
+            "phase": "post_stream_pending",
+            "outcome": "invalid_batch",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "post_stream_pending",
+            "outcome": "invalid_batch",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "report_after_close",
+          "expected": {
+            "phase": "post_stream_pending",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "post_stream_flush",
+          "expected": {
+            "phase": "finalized",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 1,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "track",
+          "expected": {
+            "phase": "finalized",
+            "outcome": "invalid_batch",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 1,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "finalized",
+            "outcome": "invalid_batch",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 1,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "finalized",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 1,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "one lane inband then closed",
+      "steps": [
+        {
+          "op": "report_in_band",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 0,
+            "costs": 0,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "headers_close",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 0,
+            "costs": 0,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "report_after_close",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "report_failed",
+            "header": true,
+            "usage": 1,
+            "events": 0,
+            "costs": 0,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "post_stream_flush",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 0,
+            "costs": 0,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "stamped",
+            "outcome": "ok",
+            "header": true,
+            "usage": 1,
+            "events": 0,
+            "costs": 0,
+            "token": true,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "late usage after finish",
+      "steps": [
+        {
+          "op": "track",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": ["events", "costs"]
+          }
+        },
+        {
+          "op": "report_after_close",
+          "expected": {
+            "phase": "post_stream_pending",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": ["events", "costs"]
+          }
+        },
+        {
+          "op": "post_stream_flush",
+          "expected": {
+            "phase": "finalized",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 1,
+            "deliveryAnalytics": 0,
+            "warnings": ["events", "costs"]
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "finalized",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 1,
+            "deliveryAnalytics": 0,
+            "warnings": ["events", "costs"]
+          }
+        }
+      ]
+    },
+    {
+      "name": "R5-1 costs-only no token",
+      "steps": [
+        {
+          "op": "cost",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": ["costs"]
+          }
+        }
+      ]
+    },
+    {
+      "name": "R5-1 events-only no token",
+      "steps": [
+        {
+          "op": "track",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": []
+          }
+        },
+        {
+          "op": "finish",
+          "expected": {
+            "phase": "open",
+            "outcome": "ok",
+            "header": false,
+            "usage": 0,
+            "events": 0,
+            "costs": 0,
+            "token": false,
+            "deliveries": 0,
+            "deliveryAnalytics": 0,
+            "warnings": ["events"]
+          }
+        }
+      ]
+    }
+  ]
+}
