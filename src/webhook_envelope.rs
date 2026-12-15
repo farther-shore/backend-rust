@@ -188,12 +188,14 @@ pub(crate) fn parse_rfc3339(value: &str) -> Option<i64> {
     }
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
     let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
+    let days_in_month = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&day) || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
     let mut rest = value.get(19..)?;
@@ -215,11 +217,19 @@ pub(crate) fn parse_rfc3339(value: &str) -> Option<i64> {
                 _ => return None,
             };
             let zone = &rest[1..];
-            if zone.len() != 5 || zone.as_bytes()[2] != b':' {
+            if zone.len() != 5
+                || !zone.is_ascii()
+                || zone.as_bytes()[2] != b':'
+                || !zone[..2].bytes().all(|byte| byte.is_ascii_digit())
+                || !zone[3..].bytes().all(|byte| byte.is_ascii_digit())
+            {
                 return None;
             }
             let hours: i64 = zone[..2].parse().ok()?;
             let minutes: i64 = zone[3..].parse().ok()?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
             sign * (hours * 60 + minutes)
         }
     };

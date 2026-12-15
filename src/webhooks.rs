@@ -941,6 +941,45 @@ mod tests {
     }
 
     #[test]
+    fn rejects_impossible_calendar_dates_and_offsets() {
+        for bad in [
+            "2026-02-29T00:00:00Z",
+            "2026-02-30T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-06-31T00:00:00Z",
+            "2026-00-01T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+            "2026-01-01T00:00:00+99:99",
+            "2026-01-01T00:00:00+24:00",
+            "2026-01-01T00:00:00-00:60",
+            "2026-01-01T00:00:00++1:00",
+            "2026-01-01T00:00:00+01:+1",
+            "2026-01-01T00:00:00+0é:0",
+            "2026-01-01T00:00:00+00:é",
+            "2016-12-31T23:59:60Z",
+        ] {
+            assert_eq!(parse_rfc3339(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn accepts_gregorian_leap_days_and_bounded_offsets() {
+        assert_eq!(parse_rfc3339("2000-02-29T00:00:00Z"), Some(951_782_400_000));
+        assert_eq!(
+            parse_rfc3339("2026-01-01T05:45:00+05:45"),
+            parse_rfc3339("2026-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            parse_rfc3339("2026-01-01T00:00:00-23:59"),
+            parse_rfc3339("2026-01-01T23:59:00Z")
+        );
+        assert!(parse_rfc3339("2026-02-28T23:59:59.999Z").is_some());
+        assert!(parse_rfc3339("2026-04-30T23:59:59Z").is_some());
+    }
+
+    #[test]
     fn an_empty_signing_key_is_refused() {
         assert!(secret_key_bytes("").is_none());
         assert!(secret_key_bytes("fswh_").is_none());

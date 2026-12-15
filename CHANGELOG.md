@@ -6,6 +6,10 @@ break the API, and each break is listed here.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-14
+
+- Webhook timestamps with an impossible date, a malformed time zone offset or a 60th second are refused. They were accepted before and could be read as another time.
+
 ## [0.3.0] - 2026-12-11
 
 - Post-stream usage delivery continues when you drop the report future. A terminal delivery failure sends one warning to `on_warning`.
