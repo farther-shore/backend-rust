@@ -84,7 +84,7 @@ pub struct Usage {
     meter: String,
     values: BTreeMap<String, u64>,
     dims: BTreeMap<String, String>,
-    units_consumed: BTreeMap<String, String>,
+    pub(crate) units_consumed: BTreeMap<String, String>,
 }
 
 impl Usage {
@@ -119,7 +119,7 @@ impl Usage {
         self
     }
 
-    fn units_only(&self) -> bool {
+    pub(crate) fn units_only(&self) -> bool {
         !self.units_consumed.is_empty()
             && self.meter.is_empty()
             && self.values.is_empty()
@@ -150,8 +150,8 @@ pub struct ReportResult {
 pub enum ReportError {
     /// The usage itself is malformed. Nothing was sent.
     Invalid {
-        /// `invalid_meter_key`, `invalid_meter_value` or
-        /// `invalid_units_consumed`.
+        /// `invalid_meter_key`, `invalid_meter_value`,
+        /// `invalid_units_consumed` or `invalid_background_usage`.
         code: ErrorCode,
         /// What is wrong with it.
         message: String,
@@ -239,7 +239,7 @@ pub(crate) struct Measurement {
 
 pub(crate) type Units = BTreeMap<String, String>;
 
-fn validate_measurement(usage: &Usage) -> Result<Measurement, ReportError> {
+pub(crate) fn validate_measurement(usage: &Usage) -> Result<Measurement, ReportError> {
     let key_error = |what: &str, key: &str| {
         ReportError::invalid(
             ErrorCode::InvalidMeterKey,
@@ -290,7 +290,7 @@ fn units_error(message: impl Into<String>) -> ReportError {
     ReportError::invalid(ErrorCode::InvalidUnitsConsumed, message)
 }
 
-fn validate_units(units: &Units) -> Result<(), ReportError> {
+pub(crate) fn validate_units(units: &Units) -> Result<(), ReportError> {
     if units.len() > MAX_UNITS_ENTRIES {
         return Err(units_error(format!(
             "units_consumed may name at most {MAX_UNITS_ENTRIES} usage units"

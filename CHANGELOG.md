@@ -6,6 +6,16 @@ break the API, and each break is listed here.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-18
+
+- `Client::report_background_usage` reports usage that no request caused, such
+  as a running sandbox or stored data. The result says whether the customer's
+  work should stop and what is left of their balance. Not available yet: this
+  SDK does not yet read the report address from a verified request, so
+  background usage reporting works only in the Node SDK for now.
+- A request that arrives just as the first key fetch finishes is verified. It
+  could be refused with a 401 saying the keys were not loaded yet.
+
 ## [0.3.1] - 2026-12-14
 
 - Webhook timestamps with an impossible date, a malformed time zone offset or a 60th second are refused. They were accepted before and could be read as another time.

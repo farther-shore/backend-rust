@@ -86,6 +86,7 @@
 
 mod analytics_id;
 mod analytics_json;
+mod background_usage;
 mod claims;
 mod client;
 mod context;
@@ -128,6 +129,7 @@ pub mod testing;
 #[cfg_attr(docsrs, doc(cfg(feature = "tower")))]
 pub mod tower;
 
+pub use background_usage::{BackgroundUsage, BackgroundUsageResult, Balance};
 pub use claims::{Principal, SignedContext, Subject};
 pub use client::{Client, ClientBuilder, Health};
 pub use context::{Caller, Context};
@@ -142,8 +144,8 @@ pub use platform::{Environment, EnvironmentSelector};
 pub use request::{body_hash_exempt, Headers, IncomingBody, IncomingRequest, MAX_BODY_BYTES};
 pub use usage::{BoxFuture, ReportError, ReportResult, ResponseLane, StreamMeter, Usage};
 pub use vocabulary::{
-    CredentialKind, EnvironmentKind, ErrorCode, MemberVia, ReplayMode, SubjectKind, Transport,
-    SECRET_KEY_ENV, WEBHOOK_PATH,
+    BackgroundUsageStopReason, CredentialKind, EnvironmentKind, ErrorCode, MemberVia, ReplayMode,
+    SubjectKind, Transport, SECRET_KEY_ENV, WEBHOOK_PATH,
 };
 
 #[doc(hidden)]

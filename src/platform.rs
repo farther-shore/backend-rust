@@ -607,17 +607,18 @@ impl KeyCache {
 
     async fn fetch(&self) -> Result<(), Error> {
         let downloaded = self.download().await;
+        let downloaded = downloaded.map(|keys| {
+            self.keys.store(Some(Arc::new(KeySet {
+                keys,
+                fetched_at: (self.clock)(),
+            })));
+        });
         // Recorded when the attempt ends, so a caller that goes away
-        // mid-fetch does not use up the interval.
+        // mid-fetch does not use up the interval, and after the keys are
+        // stored, so a caller that sees a recent fetch also sees its keys.
         *lock(&self.last_fetch) = Some((self.clock)());
         match downloaded {
-            Ok(keys) => {
-                self.keys.store(Some(Arc::new(KeySet {
-                    keys,
-                    fetched_at: (self.clock)(),
-                })));
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(error) => match self.keys.load().as_ref().map(|set| set.fetched_at) {
                 None => Err(Error::new(
                     ErrorCode::JwksUnavailable,
@@ -653,5 +654,42 @@ impl KeyCache {
             .filter(|key| !key.kid.is_empty())
             .map(|key| (key.kid.clone(), Arc::new(key)))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Weak;
+
+    use super::*;
+    use crate::testing::Platform;
+
+    /// A request that sees a recent fetch makes no call of its own, so it must
+    /// find the keys that fetch brought back. The clock is read between the
+    /// two writes, which makes it the place to look.
+    #[tokio::test]
+    async fn a_first_fetch_is_recent_only_once_its_keys_are_stored() {
+        let gap = Arc::new(AtomicBool::new(false));
+        let cache = Arc::new_cyclic(|cache: &Weak<KeyCache>| {
+            let (cache, gap) = (cache.clone(), Arc::clone(&gap));
+            KeyCache::new(
+                Api {
+                    http: Arc::new(Platform::new()),
+                },
+                "https://platform.test/.well-known/jwks.json".to_owned(),
+                Arc::new(move || {
+                    if let Some(cache) = cache.upgrade() {
+                        if lock(&cache.last_fetch).is_some() && cache.keys.load().is_none() {
+                            gap.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    SystemTime::now()
+                }),
+            )
+        });
+        assert!(cache.fetch().await.is_ok());
+        assert!(cache.keys.load().is_some());
+        assert!(!gap.load(Ordering::SeqCst));
     }
 }

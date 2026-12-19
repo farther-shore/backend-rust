@@ -1,0 +1,432 @@
+{
+  "version": 1,
+  "about": "Usage that no request caused, as every backend SDK reports it. `reports`: the input in wire names and the exact JSON body it becomes; the SDK posts it to `reportUrl` with the secret key as bearer and the base64url HMAC-SHA256 of the sent bytes in x-fs-metering-sig, and needs no startup call first. `refused`: input the SDK raises itself, sending nothing. `answers`: the responses the platform gives in turn, how many are used, and what the caller is told. A retry sends the same bytes. packages/contracts/test/background-usage-report.test.mjs holds every body and accepted answer to the platform's own schema.",
+  "reportUrl": "https://api.example.com/_fs/usage/reports",
+  "reports": [
+    {
+      "name": "an amount drawn from a balance",
+      "input": {
+        "source": "sandbox_compute",
+        "subscriberId": "sub_1",
+        "eventId": "sandbox-7:12:01",
+        "occurredAt": "2026-12-15T12:01:00.000Z",
+        "unitsConsumed": { "compute_ms": "60000" }
+      },
+      "body": {
+        "source": "sandbox_compute",
+        "subscriberId": "sub_1",
+        "eventId": "sandbox-7:12:01",
+        "occurredAt": "2026-12-15T12:01:00.000Z",
+        "unitsConsumed": { "compute_ms": "60000" }
+      }
+    },
+    {
+      "name": "a measurement on a meter",
+      "input": {
+        "source": "stored_data",
+        "subscriberId": "sub_1",
+        "eventId": "volume-3:2026-12-15T12",
+        "occurredAt": "2026-12-15T12:59:59.250Z",
+        "meter": "storage",
+        "values": { "gb_hours": 50, "files": 0 },
+        "dims": { "region": "us-east", "class": "hot" }
+      },
+      "body": {
+        "source": "stored_data",
+        "subscriberId": "sub_1",
+        "eventId": "volume-3:2026-12-15T12",
+        "occurredAt": "2026-12-15T12:59:59.250Z",
+        "measurement": {
+          "meter": "storage",
+          "values": { "gb_hours": 50, "files": 0 },
+          "dims": { "region": "us-east", "class": "hot" }
+        }
+      }
+    },
+    {
+      "name": "an amount and a measurement together",
+      "input": {
+        "source": "sandbox_compute",
+        "subscriberId": "sub_1",
+        "eventId": "sandbox-7:12:02",
+        "occurredAt": "2026-12-15T12:02:00.000Z",
+        "unitsConsumed": { "usd": "0.000000001" },
+        "meter": "compute",
+        "values": { "cpu_ms": 60000 }
+      },
+      "body": {
+        "source": "sandbox_compute",
+        "subscriberId": "sub_1",
+        "eventId": "sandbox-7:12:02",
+        "occurredAt": "2026-12-15T12:02:00.000Z",
+        "unitsConsumed": { "usd": "0.000000001" },
+        "measurement": { "meter": "compute", "values": { "cpu_ms": 60000 } }
+      }
+    }
+  ],
+  "refused": [
+    {
+      "name": "no source",
+      "change": { "source": "" },
+      "code": "invalid_background_usage"
+    },
+    {
+      "name": "no customer",
+      "change": { "subscriberId": " " },
+      "code": "invalid_background_usage"
+    },
+    {
+      "name": "no event id",
+      "change": { "eventId": "" },
+      "code": "invalid_background_usage"
+    },
+    {
+      "name": "no address",
+      "change": { "reportUrl": "" },
+      "code": "invalid_background_usage"
+    },
+    {
+      "name": "an address with no scheme",
+      "change": { "reportUrl": "api.example.com/_fs/usage/reports" },
+      "code": "invalid_background_usage"
+    },
+    {
+      "name": "an address in the clear",
+      "change": { "reportUrl": "http://api.example.com/_fs/usage/reports" },
+      "code": "invalid_background_usage"
+    },
+    {
+      "name": "no amount",
+      "change": { "unitsConsumed": null },
+      "code": "invalid_meter_key"
+    },
+    {
+      "name": "an amount that is not a decimal",
+      "change": { "unitsConsumed": { "compute_ms": "6e4" } },
+      "code": "invalid_units_consumed"
+    },
+    {
+      "name": "a meter key the platform refuses",
+      "change": {
+        "unitsConsumed": null,
+        "meter": "Compute",
+        "values": { "cpu_ms": 1 }
+      },
+      "code": "invalid_meter_key"
+    },
+    {
+      "name": "a value above what the platform takes",
+      "change": {
+        "unitsConsumed": null,
+        "meter": "compute",
+        "values": { "cpu_ms": 1000000001 }
+      },
+      "code": "invalid_meter_value"
+    },
+    {
+      "name": "more dims than the platform takes",
+      "change": {
+        "unitsConsumed": null,
+        "meter": "compute",
+        "values": { "cpu_ms": 1 },
+        "dims": {
+          "d0": "x",
+          "d1": "x",
+          "d2": "x",
+          "d3": "x",
+          "d4": "x",
+          "d5": "x",
+          "d6": "x",
+          "d7": "x",
+          "d8": "x",
+          "d9": "x",
+          "d10": "x",
+          "d11": "x",
+          "d12": "x",
+          "d13": "x",
+          "d14": "x",
+          "d15": "x",
+          "d16": "x",
+          "d17": "x",
+          "d18": "x",
+          "d19": "x",
+          "d20": "x"
+        }
+      },
+      "code": "invalid_meter_value"
+    }
+  ],
+  "answers": [
+    {
+      "name": "counted, with a balance left",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "accepted": true,
+            "stop": false,
+            "balance": { "unit": "compute_ms", "remaining": "3540000" }
+          }
+        }
+      ],
+      "result": {
+        "ok": true,
+        "stop": false,
+        "balance": { "unit": "compute_ms", "remaining": "3540000" }
+      }
+    },
+    {
+      "name": "counted, with no balance to draw from",
+      "responses": [
+        { "status": 200, "body": { "accepted": true, "stop": false } }
+      ],
+      "result": { "ok": true, "stop": false }
+    },
+    {
+      "name": "the balance is used up",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "accepted": true,
+            "stop": true,
+            "stopReason": "balance_exhausted",
+            "balance": { "unit": "compute_ms", "remaining": "0" }
+          }
+        }
+      ],
+      "result": {
+        "ok": true,
+        "stop": true,
+        "stopReason": "balance_exhausted",
+        "balance": { "unit": "compute_ms", "remaining": "0" }
+      }
+    },
+    {
+      "name": "a limit is reached",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "accepted": true,
+            "stop": true,
+            "stopReason": "limit_reached"
+          }
+        }
+      ],
+      "result": { "ok": true, "stop": true, "stopReason": "limit_reached" }
+    },
+    {
+      "name": "the customer is no longer served",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "accepted": true,
+            "stop": true,
+            "stopReason": "customer_inactive"
+          }
+        }
+      ],
+      "result": { "ok": true, "stop": true, "stopReason": "customer_inactive" }
+    },
+    {
+      "name": "unavailable, then counted",
+      "responses": [
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "usage_report_unavailable",
+              "message": "Try again."
+            }
+          }
+        },
+        {
+          "status": 429,
+          "body": {
+            "error": {
+              "code": "authentication_rate_limited",
+              "message": "Try again."
+            }
+          }
+        },
+        { "status": 200, "body": { "accepted": true, "stop": false } }
+      ],
+      "result": { "ok": true, "stop": false }
+    },
+    {
+      "name": "refused: sent once",
+      "responses": [
+        {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": "source_not_in_plan",
+              "message": "This customer's plan does not include this usage."
+            }
+          }
+        }
+      ],
+      "result": { "ok": false, "code": "source_not_in_plan", "status": 403 }
+    },
+    {
+      "name": "unavailable on every try",
+      "responses": [
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "usage_report_unavailable",
+              "message": "Try again."
+            }
+          }
+        },
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "usage_report_unavailable",
+              "message": "Try again."
+            }
+          }
+        },
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "usage_report_unavailable",
+              "message": "Try again."
+            }
+          }
+        },
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "usage_report_unavailable",
+              "message": "Try again."
+            }
+          }
+        }
+      ],
+      "result": {
+        "ok": false,
+        "code": "usage_report_unavailable",
+        "status": 503
+      }
+    },
+    {
+      "name": "an answer that is not the platform's, then counted: nothing of the first is kept",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "accepted": true,
+            "stopReason": "limit_reached",
+            "balance": { "unit": "compute_ms", "remaining": "5" }
+          }
+        },
+        { "status": 200, "body": { "accepted": true, "stop": false } }
+      ],
+      "result": { "ok": true, "stop": false }
+    },
+    {
+      "name": "a stop reason that is not text, then the answer",
+      "responses": [
+        {
+          "status": 200,
+          "body": { "accepted": true, "stop": false, "stopReason": 42 }
+        },
+        {
+          "status": 200,
+          "body": {
+            "accepted": true,
+            "stop": true,
+            "stopReason": "limit_reached"
+          }
+        }
+      ],
+      "result": { "ok": true, "stop": true, "stopReason": "limit_reached" }
+    },
+    {
+      "name": "a stop reason that is false, then the answer",
+      "responses": [
+        {
+          "status": 200,
+          "body": { "accepted": true, "stop": false, "stopReason": false }
+        },
+        {
+          "status": 200,
+          "body": {
+            "accepted": true,
+            "stop": true,
+            "stopReason": "limit_reached"
+          }
+        }
+      ],
+      "result": { "ok": true, "stop": true, "stopReason": "limit_reached" }
+    },
+    {
+      "name": "a balance that is false, then the answer",
+      "responses": [
+        {
+          "status": 200,
+          "body": { "accepted": true, "stop": false, "balance": false }
+        },
+        {
+          "status": 200,
+          "body": {
+            "accepted": true,
+            "stop": true,
+            "stopReason": "limit_reached"
+          }
+        }
+      ],
+      "result": { "ok": true, "stop": true, "stopReason": "limit_reached" }
+    },
+    {
+      "name": "a balance that is not text, then the answer",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "accepted": true,
+            "stop": false,
+            "balance": { "unit": "compute_ms", "remaining": 5 }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "accepted": true,
+            "stop": false,
+            "balance": { "unit": "compute_ms", "remaining": "5" }
+          }
+        }
+      ],
+      "result": {
+        "ok": true,
+        "stop": false,
+        "balance": { "unit": "compute_ms", "remaining": "5" }
+      }
+    },
+    {
+      "name": "an answer that is not the platform's on every try",
+      "responses": [
+        { "status": 200, "body": { "ok": true } },
+        { "status": 200, "body": { "accepted": false, "stop": false } },
+        { "status": 200, "body": { "accepted": true, "stop": "no" } },
+        {
+          "status": 200,
+          "body": {
+            "accepted": true,
+            "stop": false,
+            "balance": { "unit": "compute_ms" }
+          }
+        }
+      ],
+      "result": { "ok": false }
+    }
+  ]
+}

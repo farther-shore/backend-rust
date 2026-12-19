@@ -190,15 +190,37 @@ impl Shared {
         } else {
             format!("{}{}", self.api_url, metering.endpoint)
         };
-        let signature = wire::hmac_base64url(&body, &metering.credential);
+        self.deliver_usage(&endpoint, &metering.credential, body, |_| Some(()))
+            .await
+    }
 
+    /// Posts one signed usage report until the platform answers it, and
+    /// returns what `read` takes from the accepting answer. An answer it
+    /// cannot read is sent again like a broken connection: every try sends the
+    /// same bytes, which never count twice.
+    pub(crate) async fn deliver_usage<T>(
+        &self,
+        endpoint: &str,
+        credential: &str,
+        body: Bytes,
+        read: fn(&[u8]) -> Option<T>,
+    ) -> Result<T, ReportError> {
+        let signature = wire::hmac_base64url(&body, credential);
         let mut attempt = 0;
         loop {
-            let outcome = self
-                .post_usage(&endpoint, &metering.credential, &signature, body.clone())
+            let mut outcome = self
+                .post_usage(endpoint, credential, &signature, body.clone())
                 .await;
+            if let Ok(response) = &outcome {
+                if response.status().is_success() {
+                    if let Some(answer) = read(response.body()) {
+                        return Ok(answer);
+                    }
+                    outcome =
+                        Err("the platform's answer to the report was not understood".to_owned());
+                }
+            }
             let retry_after = match &outcome {
-                Ok(response) if response.status().is_success() => return Ok(()),
                 Ok(response)
                     if response.status().as_u16() != 429
                         && !response.status().is_server_error() =>

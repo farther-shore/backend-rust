@@ -11,8 +11,8 @@ use farthershore_backend::webhooks::{
     WebhookClaim, WebhookEventType, WebhookOutcome, WebhookVerifyError,
 };
 use farthershore_backend::{
-    CredentialKind, EnvironmentKind, ErrorCode, MemberVia, ReplayMode, SubjectKind, Transport,
-    SECRET_KEY_ENV, WEBHOOK_PATH,
+    BackgroundUsageStopReason, CredentialKind, EnvironmentKind, ErrorCode, MemberVia, ReplayMode,
+    SubjectKind, Transport, SECRET_KEY_ENV, WEBHOOK_PATH,
 };
 use serde_json::Value;
 
@@ -54,6 +54,13 @@ fn every_value_set_has_exactly_the_shared_members() {
     ];
     let sets: BTreeMap<&str, BTreeSet<String>> = [
         ("Transport", names(Transport::ALL, Transport::as_str)),
+        (
+            "BackgroundUsageStopReason",
+            names(
+                BackgroundUsageStopReason::ALL,
+                BackgroundUsageStopReason::as_str,
+            ),
+        ),
         ("SubjectKind", names(SubjectKind::ALL, SubjectKind::as_str)),
         ("MemberVia", names(MemberVia::ALL, MemberVia::as_str)),
         (

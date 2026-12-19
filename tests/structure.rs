@@ -40,6 +40,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("verify", 10),
     ("webhook_receiver", 10),
     ("client", 11),
+    ("background_usage", 12),
     ("integration", 12),
     ("tower", 13),
     ("actix", 13),

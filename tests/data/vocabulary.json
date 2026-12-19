@@ -51,7 +51,8 @@
       "codes": {
         "invalid_meter_key": null,
         "invalid_meter_value": null,
-        "invalid_units_consumed": null
+        "invalid_units_consumed": null,
+        "invalid_background_usage": null
       }
     },
     "startup": {
@@ -67,6 +68,14 @@
       "values": {
         "RESPONSE_HEADERS": "in_band",
         "POST_STREAM": "post_stream"
+      }
+    },
+    "BackgroundUsageStopReason": {
+      "about": "Why a customer's background work should stop.",
+      "values": {
+        "BALANCE_EXHAUSTED": "balance_exhausted",
+        "LIMIT_REACHED": "limit_reached",
+        "CUSTOMER_INACTIVE": "customer_inactive"
       }
     },
     "SubjectKind": {

@@ -142,6 +142,9 @@ value_set! {
         InvalidMeterValue => "invalid_meter_value",
         /// A `units_consumed` entry is malformed.
         InvalidUnitsConsumed => "invalid_units_consumed",
+        /// A [`BackgroundUsage`](crate::BackgroundUsage) field is missing or
+        /// malformed.
+        InvalidBackgroundUsage => "invalid_background_usage",
         /// The client was built with an option it cannot honour.
         InvalidConfiguration => "invalid_configuration",
     }
@@ -190,6 +193,7 @@ impl ErrorCode {
             Self::InvalidMeterKey
             | Self::InvalidMeterValue
             | Self::InvalidUnitsConsumed
+            | Self::InvalidBackgroundUsage
             | Self::InvalidConfiguration => return None,
         };
         Some(status)
@@ -205,6 +209,19 @@ value_set! {
         /// The usage was delivered with a separate call after the response
         /// had started.
         PostStream => "post_stream",
+    }
+}
+
+value_set! {
+    /// Why a customer's background work should stop. See
+    /// [`BackgroundUsageResult::stop_reason`](crate::BackgroundUsageResult::stop_reason).
+    pub enum BackgroundUsageStopReason {
+        /// Their balance is used up.
+        BalanceExhausted => "balance_exhausted",
+        /// They reached a limit.
+        LimitReached => "limit_reached",
+        /// Their subscription no longer serves them.
+        CustomerInactive => "customer_inactive",
     }
 }
 

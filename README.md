@@ -292,6 +292,61 @@ when it does not.
 Malformed usage is a `ReportError::Invalid` with `invalid_meter_key`,
 `invalid_meter_value` or `invalid_units_consumed`, and nothing is sent.
 
+### Background usage: no request
+
+> **Not available yet.** This SDK does not yet read the report address from a
+> verified request, so its reports cannot reach the platform. Background usage
+> reporting works only in the Node SDK for now.
+
+Some usage has no request behind it: a running sandbox, stored data, a nightly
+job. Declare it in your business with `fs.backgroundUsage()`, save the
+customer's `subscriber_id` and the report address when they start the work, and
+report while it runs:
+
+```rust,no_run
+use std::time::SystemTime;
+
+use farthershore_backend::{BackgroundUsage, Client, ReportError, Usage};
+
+struct Sandbox {
+    id: String,
+    subscriber_id: String,
+    report_url: String,
+}
+
+/// Returns whether the sandbox must stop.
+async fn report_minute(
+    fs: &Client,
+    sandbox: &Sandbox,
+    minute: u64,
+    ended_at: SystemTime,
+) -> Result<bool, ReportError> {
+    let result = fs
+        .report_background_usage(BackgroundUsage {
+            source: "sandbox_compute".into(),
+            subscriber_id: sandbox.subscriber_id.clone(),
+            report_url: sandbox.report_url.clone(),
+            event_id: format!("{}:{minute}", sandbox.id),
+            occurred_at: ended_at,
+            usage: Usage::default().units_consumed("compute_ms", "60000"),
+        })
+        .await?;
+    Ok(result.stop)
+}
+```
+
+`report_url` is the report address of one of the customer's requests. The amount
+is the same `Usage` a request reports. It is drawn from the same balance and
+counted against the same limits as the customer's requests. The work has already
+happened, so a report is counted even when nothing is left, and `stop` tells you
+to end the work. `stop_reason` is a `BackgroundUsageStopReason`. The work can
+only stop when a report is answered, so report often.
+
+`ReportError::NotRecorded` means the usage is not confirmed. When its `status` is
+`None`, 429 or 5xx, report it again with the same `event_id`, within 7 days of
+`occurred_at`: the same `event_id` never counts twice. Any other status is a
+refusal: keep the report and fix its cause first.
+
 ## Webhooks
 
 The platform delivers subscription, payment, balance and customer events to
@@ -574,6 +629,7 @@ against the shared vocabulary.
 | `invalid_meter_key`           | `InvalidMeterKey`           | none   | A meter, measure or dimension key is malformed                |
 | `invalid_meter_value`         | `InvalidMeterValue`         | none   | A usage value is malformed, or a request has too many         |
 | `invalid_units_consumed`      | `InvalidUnitsConsumed`      | none   | A `units_consumed` entry is malformed                         |
+| `invalid_background_usage`    | `InvalidBackgroundUsage`    | none   | A `BackgroundUsage` field is missing or malformed             |
 | `invalid_configuration`       | `InvalidConfiguration`      | none   | The client was built with an option it cannot honour          |
 
 A failure to load the configuration keeps the status the platform answered
