@@ -3,14 +3,14 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use crate::http_client::{BoxError, Clock};
-use crate::wire;
+use crate::signing;
 use crate::wire::{lock, BoxFuture};
 
 /// Remembers accepted request ids so a replayed request is refused.
 ///
 /// The default store is in memory, so replay protection covers one process.
 /// To cover several replicas, implement this over a shared store (for
-/// example Redis `SET key 1 NX EX 610`) and pass it to
+/// example Redis `SET key 1 NX EX 70`) and pass it to
 /// [`ClientBuilder::nonce_store`](crate::ClientBuilder::nonce_store).
 ///
 /// ```
@@ -26,7 +26,7 @@ use crate::wire::{lock, BoxFuture};
 ///         id: &'a str,
 ///     ) -> Pin<Box<dyn Future<Output = Result<bool, BoxError>> + Send + 'a>> {
 ///         Box::pin(async move {
-///             // SET {id} 1 NX EX 610; return Ok(true) when the key existed.
+///             // SET {id} 1 NX EX 70; return Ok(true) when the key existed.
 ///             let _ = id;
 ///             Ok(false)
 ///         })
@@ -34,7 +34,7 @@ use crate::wire::{lock, BoxFuture};
 /// }
 /// ```
 pub trait NonceStore: Send + Sync + 'static {
-    /// Reports whether `id` was already seen within the replay window, and
+    /// Reports whether `id` was already seen within the last 70 seconds, and
     /// remembers it if not. An error refuses the request: a store that cannot
     /// answer never lets a request through.
     fn check_and_remember<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, BoxError>>;
@@ -42,17 +42,16 @@ pub trait NonceStore: Send + Sync + 'static {
 
 const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
 
-// A request signed at the far edge of the replay window stays valid for a
-// whole window after it is first accepted, so an id is remembered for twice
-// the window plus the clock-skew allowance.
+// A signature is accepted from one clock skew before it was made until one
+// clock skew after its window, so an id is remembered for all of that.
 const DEFAULT_TTL: Duration =
-    Duration::from_secs((2 * (wire::REPLAY_WINDOW_SECONDS + wire::CLOCK_SKEW_SECONDS)) as u64);
+    Duration::from_secs((signing::WINDOW_SECONDS + 2 * signing::CLOCK_SKEW_SECONDS) as u64);
 
 const SHARDS: usize = 64;
 
 /// The default, in-process [`NonceStore`]: one million ids, each remembered
-/// for 610 seconds (twice the replay window plus the clock-skew allowance).
-/// That is room for about 1,600 requests a second, sustained; use
+/// for 70 seconds (the signature window plus the clock-skew allowance on both
+/// sides). That is room for about 14,000 requests a second, sustained; use
 /// [`with_capacity`](Self::with_capacity) for more.
 ///
 /// Ids are spread over independently locked shards, so requests on different
@@ -81,7 +80,7 @@ impl MemoryNonceStore {
 
     /// A store that remembers up to `max_entries` ids. Each costs roughly
     /// 200 bytes while it is remembered. Size it for your peak request rate
-    /// times 610 seconds.
+    /// times 70 seconds.
     pub fn with_capacity(max_entries: usize) -> Self {
         Self::with(max_entries, std::sync::Arc::new(SystemTime::now))
     }
@@ -115,7 +114,7 @@ impl MemoryNonceStore {
     fn check(&self, id: &str) -> bool {
         use std::hash::BuildHasher as _;
         let now = (self.clock)();
-        let expired = |at: SystemTime| now.duration_since(at).unwrap_or(Duration::ZERO) >= self.ttl;
+        let expired = |at: SystemTime| now.duration_since(at).unwrap_or(Duration::ZERO) > self.ttl;
         let shard = (self.hasher.hash_one(id) as usize) % self.shards.len();
         let mut state = lock(&self.shards[shard]);
         if let Some(previous) = state.seen.get(id) {
@@ -230,7 +229,7 @@ mod tests {
         let store = MemoryNonceStore::with(10, clock);
         assert!(!store.check("a"));
         assert!(store.check("a"));
-        advance(&now, 609);
+        advance(&now, 70);
         assert!(store.check("a"));
         advance(&now, 1);
         assert!(!store.check("a"));
@@ -245,7 +244,7 @@ mod tests {
         assert!(!store.check("b"));
         assert!(store.check("c"));
         assert!(store.check("a"));
-        advance(&now, 610);
+        advance(&now, 71);
         assert!(!store.check("c"));
         assert_eq!(store.len(), 1);
     }
@@ -255,7 +254,7 @@ mod tests {
         let (clock, now) = clock();
         let store = MemoryNonceStore::with(10, clock);
         assert!(!store.check("a"));
-        advance(&now, 610);
+        advance(&now, 71);
         assert!(!store.check("a"));
         advance(&now, 10);
         assert!(!store.check("b"));

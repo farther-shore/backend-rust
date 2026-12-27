@@ -1,14 +1,14 @@
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 
 use crate::claims::SignedContext;
 use crate::context::Verified;
 use crate::error::Error;
 use crate::names;
-use crate::platform::{Config, Environment};
+use crate::platform::{Config, Environment, Identity};
 use crate::request::{Extracted, Headers};
 use crate::shared::Shared;
-use crate::vocabulary::{EnvironmentKind, ErrorCode};
+use crate::signing::{self, Refusal, SignedRequest};
+use crate::vocabulary::{EnvironmentKind, ErrorCode, SignatureRefusalReason};
 use crate::wire;
 
 /// One configuration refresh shared by the environment and route checks. It
@@ -29,39 +29,53 @@ impl Refresh<'_> {
     async fn get(&mut self) -> &Result<Arc<Config>, Error> {
         match &mut self.result {
             Some(result) => result,
-            empty => {
-                // Its own task: the refresh is shared by every request
-                // waiting on it and has used a rate-limit slot, so one caller
-                // going away must not abandon it.
-                let shared = Arc::clone(self.shared);
-                let refresh = tokio::spawn(async move { shared.config.refresh().await });
-                empty.insert(refresh.await.unwrap_or_else(|_| {
-                    Err(Error::new(
-                        ErrorCode::JwksUnavailable,
-                        "the configuration refresh did not finish",
-                    ))
-                }))
-            }
+            empty => empty.insert(self.shared.config.refresh().await),
+        }
+    }
+
+    /// The same for a request the cached configuration can serve too.
+    async fn get_briefly(&mut self) -> &Result<Arc<Config>, Error> {
+        match &mut self.result {
+            Some(result) => result,
+            empty => empty.insert(self.shared.config.refresh_briefly().await),
+        }
+    }
+
+    /// The configuration this request refreshed to, or the one it began with.
+    fn latest<'c>(&'c self, config: &'c Config) -> &'c Config {
+        match &self.result {
+            Some(Ok(fresh)) => fresh,
+            _ => config,
         }
     }
 }
 
+/// The numbers and lists a request's headers carry, read strictly.
+struct Parsed {
+    timestamp: i64,
+    environment_epoch: i64,
+    key_ids: Vec<String>,
+}
+
 /// Refuses a request that cannot verify, from its headers alone: no
-/// signature, a required header missing, or a timestamp outside the window.
-/// It runs before the body is read and before configuration is loaded, so
-/// such a request costs no memory and no call to the platform.
-pub(crate) fn preflight(shared: &Shared, headers: &dyn Headers) -> Result<(), Error> {
-    let malformed = |message: &str| Error::new(ErrorCode::MalformedSignature, message);
+/// signature, or a required header missing or malformed. It runs before the
+/// body is read and before configuration is loaded, so such a request costs
+/// no memory and no call to the platform.
+pub(crate) fn preflight(headers: &dyn Headers) -> Result<(), Error> {
     let value = |name: &str| headers.get(name).unwrap_or_default();
     if value(names::HEADER_SIGNATURE).is_empty() {
         return Err(Error::new(
             ErrorCode::MissingSignature,
-            "request is missing the x-fs-signature header",
+            format!("request is missing the {} header", names::HEADER_SIGNATURE),
         ));
     }
+    // Sent on every request, and empty when there is nothing to say.
     let optional = [names::HEADER_ENVIRONMENT_ID, names::HEADER_POLICY_VERSION];
     let required = [
-        names::HEADER_KEY_ID,
+        names::HEADER_CERTIFICATE,
+        names::HEADER_KEY_IDS,
+        names::HEADER_ENVIRONMENT_EPOCH,
+        names::HEADER_REPORT_URL,
         names::HEADER_REQUEST_ID,
         names::HEADER_TIMESTAMP,
         names::HEADER_BUSINESS_ID,
@@ -71,100 +85,72 @@ pub(crate) fn preflight(shared: &Shared, headers: &dyn Headers) -> Result<(), Er
     if optional.iter().any(|name| headers.get(name).is_none())
         || required.iter().any(|name| value(name).is_empty())
     {
-        return Err(malformed(
+        return Err(Error::new(
+            ErrorCode::MalformedSignature,
             "request is missing one or more required x-fs-* headers",
         ));
     }
-    let timestamp: i64 = value(names::HEADER_TIMESTAMP)
-        .parse()
-        .map_err(|_| malformed("x-fs-timestamp is not an integer"))?;
-    let (window, skew) = shared.config.loaded().map_or(
-        (wire::REPLAY_WINDOW_SECONDS, wire::CLOCK_SKEW_SECONDS),
-        |config| (config.replay_window, config.clock_skew),
-    );
-    check_timestamp(shared, window, skew, timestamp)
+    parse(
+        value(names::HEADER_TIMESTAMP),
+        value(names::HEADER_ENVIRONMENT_EPOCH),
+        value(names::HEADER_KEY_IDS),
+    )
+    .map(|_| ())
 }
 
+fn parse(timestamp: &str, environment_epoch: &str, key_ids: &str) -> Result<Parsed, Error> {
+    let malformed = |name: &str| {
+        Error::new(
+            ErrorCode::MalformedSignature,
+            format!("the {name} header is malformed"),
+        )
+    };
+    Ok(Parsed {
+        timestamp: signing::parse_integer(timestamp)
+            .ok_or_else(|| malformed(names::HEADER_TIMESTAMP))?,
+        environment_epoch: signing::parse_integer(environment_epoch)
+            .filter(|epoch| *epoch > 0)
+            .ok_or_else(|| malformed(names::HEADER_ENVIRONMENT_EPOCH))?,
+        key_ids: signing::parse_key_ids(key_ids).ok_or_else(|| malformed(names::HEADER_KEY_IDS))?,
+    })
+}
+
+/// Verifies a request that passed [`preflight`]. Nothing here calls the
+/// platform until the signature has verified.
 pub(crate) async fn verify(
     shared: &Arc<Shared>,
     config: &Config,
     request: Extracted,
 ) -> Result<Verified, Error> {
-    let malformed = |message: &str| Error::new(ErrorCode::MalformedSignature, message);
-
-    if request.signature.is_empty() {
-        return Err(Error::new(
-            ErrorCode::MissingSignature,
-            "request is missing the x-fs-signature header",
-        ));
-    }
-    let (Some(environment), Some(policy_version)) = (request.environment, request.policy_version)
-    else {
-        return Err(malformed(
-            "request is missing one or more required x-fs-* headers",
-        ));
-    };
-    if [
-        &request.kid,
-        &request.request_id,
+    let parsed = parse(
         &request.timestamp,
-        &request.business_id,
-        &request.backend_id,
-        &request.signed_body_hash,
-    ]
-    .iter()
-    .any(|value| value.is_empty())
-    {
-        return Err(malformed(
-            "request is missing one or more required x-fs-* headers",
-        ));
+        &request.environment_epoch,
+        &request.key_ids,
+    )?;
+    check_business(&config.identity, &request.business_id)?;
+    if !request.proven && request.body_hash.is_err() {
+        // What a body is refused for (read too early, too large) is told
+        // only to a sender whose signature holds.
+        check_signature(shared, &request, &parsed, &request.signed_body_hash)?;
     }
-    let timestamp: i64 = request
-        .timestamp
-        .parse()
-        .map_err(|_| malformed("x-fs-timestamp is not an integer"))?;
-    check_timestamp(shared, config.replay_window, config.clock_skew, timestamp)?;
-
-    let body_hash = request.body_hash?;
-    if request.signed_body_hash != body_hash {
-        return Err(Error::new(
-            ErrorCode::BodyHashMismatch,
-            "recomputed body hash does not match the signed x-fs-body-hash",
-        ));
-    }
-    if !config.business_id.is_empty() && request.business_id != config.business_id {
-        return Err(Error::new(
-            ErrorCode::RouteMismatch,
-            "signed business-id does not match this backend's business",
-        ));
-    }
-
-    let canonical = wire::canonical_string(&wire::SigningInput {
-        method: &request.method,
-        path: &request.path,
-        query: &request.raw_query,
-        body_hash: &body_hash,
-        request_id: &request.request_id,
-        timestamp,
-        business_id: &request.business_id,
-        backend_id: &request.backend_id,
-        route_id: &request.route_id,
-        policy_version: &policy_version,
-        context_hash: &wire::sha256_hex(request.context.as_bytes()),
-        environment_id: &environment,
-    });
-    let key = key_for(shared, config, &request.kid).await?;
-    match wire::verify(&canonical, &request.signature, &key) {
-        Err(_) => return Err(malformed("x-fs-signature could not be decoded or verified")),
-        Ok(false) => {
-            return Err(Error::new(
-                ErrorCode::BadSignature,
-                "Ed25519 signature verification failed",
-            ))
+    let body_hash = request.body_hash.clone()?;
+    if request.proven {
+        // The signature covers the signed body hash, so what is left is that
+        // the body matches it, and that the request did not go stale while
+        // its body arrived.
+        shared
+            .signatures
+            .check_still_current(&request.certificate, parsed.timestamp, (shared.clock)())
+            .map_err(refused)?;
+        if request.signed_body_hash != body_hash {
+            return Err(refused(Refusal::BodyHashMismatch));
         }
-        Ok(true) => {}
+    } else {
+        check_signature(shared, &request, &parsed, &body_hash)?;
     }
 
+    let environment = request.environment.unwrap_or_default();
+    let policy_version = request.policy_version.unwrap_or_default();
     let environment_id = (!environment.is_empty()).then_some(environment.as_str());
     let signed = signed_context(&request.context, &request.business_id)?;
     if signed
@@ -176,15 +162,20 @@ pub(crate) async fn verify(
             "the signed context disagrees with the signed environment header",
         ));
     }
+    check_deployment(
+        &config.identity,
+        &request.backend_id,
+        environment_id,
+        parsed.environment_epoch,
+    )?;
     config.accepts.check(environment_id)?;
 
     let mut refresh = Refresh {
         shared,
         result: None,
     };
-    check_backend(shared, config, &request.backend_id, &mut refresh).await?;
     let label = resolve_environment(config, environment_id, &mut refresh).await?;
-    shared.check_serves(&label)?;
+    shared.check_serves(&label, &refresh.latest(config).environments)?;
     check_route(
         shared,
         config,
@@ -198,40 +189,152 @@ pub(crate) async fn verify(
     let principal = principal_of(signed.as_ref())?;
     Ok(Verified {
         environment: label,
+        environment_epoch: parsed.environment_epoch,
+        report_url: request.report_url,
         request_id: request.request_id,
         business_id: request.business_id,
         backend_id: request.backend_id,
         route_id: request.route_id,
         policy_version,
-        signed_at: timestamp,
+        signed_at: parsed.timestamp,
         body_hash,
         principal,
         signed_context: signed,
     })
 }
 
-/// The gateway's key for `kid`. A fresh cache answers with no lock and no
-/// call. Otherwise the key set is fetched as its own task: the key id is not
-/// yet authenticated, so a caller that names an unknown key and hangs up must
-/// not be able to cancel the fetch and so dodge the limit on how often keys
-/// are fetched.
-async fn key_for(
-    shared: &Arc<Shared>,
-    config: &Config,
-    kid: &str,
-) -> Result<Arc<crate::wire::Jwk>, Error> {
-    if let Some(key) = shared.key_cache(config).fresh(kid) {
-        return Ok(key);
+/// Proves the signature from the headers alone, before any body is read. It
+/// runs the checks [`verify`] starts with, in the same order, so a request
+/// is refused with the same code either way.
+pub(crate) fn prove(shared: &Shared, config: &Config, request: &Extracted) -> Result<(), Error> {
+    let parsed = parse(
+        &request.timestamp,
+        &request.environment_epoch,
+        &request.key_ids,
+    )?;
+    check_business(&config.identity, &request.business_id)?;
+    check_signature(shared, request, &parsed, &request.signed_body_hash)
+}
+
+fn check_signature(
+    shared: &Shared,
+    request: &Extracted,
+    parsed: &Parsed,
+    body_hash: &str,
+) -> Result<(), Error> {
+    let signed = SignedRequest {
+        method: &request.method,
+        path: &request.path,
+        query: &request.raw_query,
+        body_hash: &request.signed_body_hash,
+        request_id: &request.request_id,
+        timestamp: parsed.timestamp,
+        business_id: &request.business_id,
+        backend_id: &request.backend_id,
+        environment_id: request.environment.as_deref().unwrap_or_default(),
+        environment_epoch: parsed.environment_epoch,
+        route_id: &request.route_id,
+        policy_version: request.policy_version.as_deref().unwrap_or_default(),
+        context_hash: &wire::sha256_hex(request.context.as_bytes()),
+        key_ids: &parsed.key_ids,
+        report_url: &request.report_url,
+    };
+    shared
+        .signatures
+        .check_request(
+            &request.certificate,
+            &request.signature,
+            &signed,
+            body_hash,
+            (shared.clock)(),
+        )
+        .map_err(refused)
+}
+
+/// The error a refused signature is answered with. The code is the shared
+/// one; the reason is added only where it says more.
+fn refused(refusal: Refusal) -> Error {
+    let because = |code, reason: SignatureRefusalReason, message: &str| {
+        Error::new(code, message).detail(wire::REASON_KEY, reason.as_str())
+    };
+    match refusal {
+        Refusal::CertificateInvalid => because(
+            ErrorCode::BadSignature,
+            SignatureRefusalReason::CertificateInvalid,
+            "x-fs-certificate is malformed or not signed by a trusted platform root",
+        ),
+        Refusal::UnknownPlatformRoot => because(
+            ErrorCode::BadSignature,
+            SignatureRefusalReason::UnknownPlatformRoot,
+            "x-fs-certificate names a platform root this SDK release does not know; update the SDK",
+        ),
+        Refusal::CertificateExpired => because(
+            ErrorCode::ExpiredSignature,
+            SignatureRefusalReason::CertificateExpired,
+            "x-fs-certificate is outside its validity; check this server's clock",
+        ),
+        Refusal::KeyNotAuthorized => because(
+            ErrorCode::UnknownKeyId,
+            SignatureRefusalReason::KeyNotAuthorized,
+            "the request was signed for another secret key; check that this backend's secret key is current",
+        ),
+        Refusal::BadSignature => Error::new(
+            ErrorCode::BadSignature,
+            "Ed25519 signature verification failed",
+        ),
+        Refusal::ExpiredSignature => Error::new(
+            ErrorCode::ExpiredSignature,
+            "x-fs-timestamp is outside the 60-second signature window",
+        ),
+        Refusal::BodyHashMismatch => Error::new(
+            ErrorCode::BodyHashMismatch,
+            "recomputed body hash does not match the signed x-fs-body-hash",
+        ),
     }
-    let unavailable = || Error::new(ErrorCode::JwksUnavailable, "the key lookup did not finish");
-    let (shared, kid) = (Arc::clone(shared), kid.to_owned());
-    let lookup = tokio::spawn(async move {
-        match shared.keys.get() {
-            Some(cache) => cache.find(&kid).await,
-            None => Err(unavailable()),
-        }
-    });
-    lookup.await.unwrap_or_else(|_| Err(unavailable()))
+}
+
+fn check_business(identity: &Identity, business_id: &str) -> Result<(), Error> {
+    if business_id == identity.business_id {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::RouteMismatch,
+        "signed business-id does not match this backend's business",
+    ))
+}
+
+/// Refuses a request signed for another deployment than this one. The
+/// configuration fixed which one this is, so no refresh could change the
+/// answer.
+fn check_deployment(
+    identity: &Identity,
+    backend_id: &str,
+    environment_id: Option<&str>,
+    epoch: i64,
+) -> Result<(), Error> {
+    if backend_id != identity.backend_id {
+        return Err(Error::new(
+            ErrorCode::RouteMismatch,
+            "signed backend-id is not the one this deployment serves",
+        ));
+    }
+    let same_environment = identity
+        .environment
+        .as_ref()
+        .is_none_or(|expected| expected.as_deref() == environment_id);
+    if !same_environment {
+        return Err(Error::new(
+            ErrorCode::EnvironmentMismatch,
+            "the request is for another environment than the one this deployment serves",
+        ));
+    }
+    if identity.epoch.is_some_and(|expected| expected != epoch) {
+        return Err(Error::new(
+            ErrorCode::EnvironmentMismatch,
+            "the request is for another version of this environment, which was deleted and created again",
+        ));
+    }
+    Ok(())
 }
 
 /// The request id is consumed only once everything else has passed, so a
@@ -262,26 +365,6 @@ fn principal_of(signed: Option<&SignedContext>) -> Result<Option<crate::claims::
             })
         })
         .transpose()
-}
-
-fn check_timestamp(shared: &Shared, window: i64, skew: i64, timestamp: i64) -> Result<(), Error> {
-    let now = (shared.clock)()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs() as i64);
-    let delta = now.abs_diff(timestamp);
-    if delta <= window.unsigned_abs() {
-        Ok(())
-    } else if delta <= window.saturating_add(skew).unsigned_abs() {
-        Err(Error::new(
-            ErrorCode::ClockSkew,
-            "x-fs-timestamp is outside the replay window but within clock-skew tolerance",
-        ))
-    } else {
-        Err(Error::new(
-            ErrorCode::ExpiredSignature,
-            "x-fs-timestamp is outside the replay window",
-        ))
-    }
 }
 
 fn signed_context(header: &str, business_id: &str) -> Result<Option<SignedContext>, Error> {
@@ -315,11 +398,12 @@ async fn resolve_environment(
         "environment:{}",
         id.unwrap_or(EnvironmentKind::Production.as_str())
     );
-    if refresh.acquire(&key) {
-        if let Ok(fresh) = refresh.get().await {
-            if let Some(label) = fresh.environment(id) {
-                return Ok(label.clone());
-            }
+    // A deployment fixed to one environment never learns of another.
+    if config.identity.environment.is_none() && refresh.acquire(&key) {
+        // An error means that nothing may be served any more, and says why.
+        let fresh = refresh.get().await.as_ref().map_err(Error::clone)?;
+        if let Some(label) = fresh.environment(id) {
+            return Ok(label.clone());
         }
     }
     Err(Error::new(
@@ -328,39 +412,11 @@ async fn resolve_environment(
     ))
 }
 
-/// Refuses a backend id this key does not serve. A key's backend ids can grow
-/// while this process runs (a new preview deployment bound to the same
-/// origin), and the gateway signs requests for the new id at once, so an
-/// unknown id triggers one rate-limited refresh before the request is refused.
-/// It runs only after the signature has verified.
-async fn check_backend(
-    shared: &Shared,
-    config: &Config,
-    backend_id: &str,
-    refresh: &mut Refresh<'_>,
-) -> Result<(), Error> {
-    if config.backend_ids.is_empty() || config.backend_ids.contains(backend_id) {
-        return Ok(());
-    }
-    if refresh.acquire(&format!("backend:{backend_id}")) {
-        match refresh.get().await {
-            Ok(fresh) if fresh.backend_ids.contains(backend_id) => return Ok(()),
-            Ok(_) => {}
-            Err(error) => shared.warn(&format!(
-                "bootstrap refresh failed while resolving backend {backend_id:?}: {error}"
-            )),
-        }
-    }
-    Err(Error::new(
-        ErrorCode::RouteMismatch,
-        "signed backend-id is not one this deployment serves",
-    ))
-}
-
 /// Refuses a route this backend does not serve. A newly released route
 /// reaches the gateway before this process next refreshes its configuration,
-/// so an unknown route (or a changed policy version) triggers one
-/// rate-limited refresh before the request is refused.
+/// so an unknown route triggers one rate-limited refresh before the request is
+/// refused. So does a changed policy version on a known route, but that request
+/// can be served either way, so it waits only briefly.
 async fn check_route(
     shared: &Shared,
     config: &Config,
@@ -382,12 +438,14 @@ async fn check_route(
         format!("route:{route_id}")
     };
     if refresh.acquire(&key) {
-        match refresh.get().await {
-            Ok(fresh) => known = fresh.route_ids.contains(route_id),
-            Err(error) => shared.warn(&format!(
-                "route-set refresh failed while resolving route {route_id:?}: {error}"
-            )),
-        }
+        let refreshed = if known {
+            refresh.get_briefly().await
+        } else {
+            refresh.get().await
+        };
+        // An error means that nothing may be served any more, and says why.
+        let fresh = refreshed.as_ref().map_err(Error::clone)?;
+        known = fresh.route_ids.contains(route_id);
     }
     if known {
         return Ok(());

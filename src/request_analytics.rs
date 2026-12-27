@@ -1,8 +1,26 @@
 use crate::events::AnalyticsWarning;
 use crate::names;
 use crate::reporter_phase::{reporter_transition, ReporterAction, ReporterPhase};
-use crate::usage::{lock, Reporter, ResponseLane};
+use crate::usage::{lock, ReportResult, Reporter, ResponseLane, StreamMeter};
+use crate::vocabulary::Transport;
 use std::sync::Arc;
+
+impl StreamMeter {
+    /// Ends the meter without reporting what was added. The request failed
+    /// before it answered, so the caller received none of that output.
+    pub(crate) fn discard(&self) {
+        let mut state = lock(&self.state);
+        if state.outcome.is_some() {
+            return;
+        }
+        state.totals.clear();
+        state.units = None;
+        let (_, receiver) = tokio::sync::watch::channel(Some(Ok(ReportResult {
+            transport: Transport::PostStream,
+        })));
+        state.outcome = Some(receiver);
+    }
+}
 
 impl Reporter {
     pub(crate) fn headers_open(&self) -> bool {
@@ -35,6 +53,22 @@ impl Reporter {
         if let Some(units) = state.stamped_units.take() {
             state.abandoned_units = Some(units);
         }
+    }
+
+    /// Called when the handler failed before it answered: the caller got no
+    /// result, so the usage stamped for the response is dropped with the
+    /// product events and costs that rode it. Nothing is delivered later.
+    pub(crate) fn discard_unsent(&self) {
+        let mut state = lock(&self.state);
+        if !self.lane.as_ref().is_some_and(ResponseLane::close_unsent) {
+            return;
+        }
+        state.events.clear();
+        state.costs.clear();
+        state.phase =
+            reporter_transition(state.phase, ReporterAction::AbandonUnsent).unwrap_or(state.phase);
+        state.stamped.clear();
+        state.stamped_units = None;
     }
 
     pub(crate) fn configure_events(&self, warn: Arc<dyn Fn(&str) + Send + Sync>) {

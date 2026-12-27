@@ -2,7 +2,8 @@
 //!
 //! It works with any server built on `tower` and `http` 1: axum, hyper,
 //! tonic, and others. With axum, also enable the `axum` feature for the
-//! extractors.
+//! extractors. The layer reads a request's whole body before the wrapped
+//! service runs, so behind tonic use it for unary calls only.
 //!
 //! ```no_run
 //! use farthershore_backend::tower::FartherShoreLayer;
@@ -35,7 +36,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use http::{HeaderMap, Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
@@ -43,7 +44,10 @@ use pin_project_lite::pin_project;
 use tower_layer::Layer;
 use tower_service::Service;
 
-use crate::integration::{body_too_large, body_unreadable, is_platform_header, ResponseGuard};
+use crate::integration::{
+    body_too_large, body_unreadable, is_platform_header, log_refusal, BoundedBody, Progress,
+    ResponseGuard, DRAIN_TIME, JSON_CONTENT_TYPE,
+};
 use crate::webhooks::WebhookResponse;
 use crate::{body_hash_exempt, BoxError, Client, Context, Error, ResponseLane, MAX_BODY_BYTES};
 use crate::{IncomingBody, IncomingRequest, WEBHOOK_PATH};
@@ -79,9 +83,6 @@ pub struct FartherShore<S> {
     inner: S,
     client: Client,
 }
-
-const DRAIN_BYTES: usize = 1024 * 1024;
-const DRAIN_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 
 pin_project! {
     /// The request body the wrapped service receives: the bytes the layer
@@ -239,14 +240,12 @@ impl<B: Body> Body for ResponseBody<B> {
     }
 }
 
-const JSON: &str = "application/json; charset=utf-8";
-
 fn json_response<B>(status: StatusCode, body: String) -> Response<ResponseBody<B>> {
     let mut response = Response::new(ResponseBody::full(Bytes::from(body)));
     *response.status_mut() = status;
     response.headers_mut().insert(
         http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static(JSON),
+        http::HeaderValue::from_static(JSON_CONTENT_TYPE),
     );
     response
 }
@@ -277,39 +276,35 @@ where
 {
     let declared = headers
         .get(http::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok());
+        .and_then(|value| value.to_str().ok());
+    read_into(BoundedBody::new(declared, limit), body).await
+}
+
+async fn read_into<B>(mut read: BoundedBody, body: B) -> Result<Option<Bytes>, BoxError>
+where
+    B: Body,
+    B::Error: Into<BoxError>,
+{
     let mut body = std::pin::pin!(body);
-    let mut buffer = BytesMut::new();
-    let mut fits = declared.is_none_or(|length| length <= limit as u64);
-    let mut seen = 0usize;
     let drain = tokio::time::sleep(DRAIN_TIME);
     tokio::pin!(drain);
     loop {
         let frame = tokio::select! {
             frame = body.frame() => frame,
-            () = &mut drain, if !fits => return Ok(None),
+            () = &mut drain, if !read.fits() => return Ok(None),
         };
         let Some(frame) = frame else {
-            return Ok(fits.then(|| buffer.freeze()));
+            return Ok(read.finish());
         };
         let Ok(data) = frame.map_err(Into::into)?.into_data() else {
             continue;
         };
-        seen = seen.saturating_add(data.remaining());
-        if fits && seen <= limit {
-            buffer.put(data);
-            continue;
-        }
-        if fits {
-            fits = false;
-            buffer = BytesMut::new();
-            drain
+        match read.push(data) {
+            Progress::More => {}
+            Progress::Overflowed => drain
                 .as_mut()
-                .reset(tokio::time::Instant::now() + DRAIN_TIME);
-        }
-        if seen > limit.saturating_add(DRAIN_BYTES) {
-            return Ok(None);
+                .reset(tokio::time::Instant::now() + DRAIN_TIME),
+            Progress::Stop => return Ok(None),
         }
     }
 }
@@ -358,7 +353,7 @@ where
             }
 
             let uri = sent_uri(&parts);
-            if uri.path() == WEBHOOK_PATH {
+            if client.public_path(uri.path()) == WEBHOOK_PATH {
                 let limit = client.webhook_max_body_bytes();
                 let mut received = Bytes::new();
                 if parts.method == http::Method::POST {
@@ -376,12 +371,29 @@ where
                 return Ok(webhook_response(answer.await));
             }
 
-            let refuse = |error: Error| Ok(json_response(error.status(), error.body()));
-            // A request that cannot verify is refused before any of its body
-            // is read.
-            if let Err(error) = client.preflight(&parts.headers) {
-                return refuse(error);
-            }
+            let refuse = |error: Error| {
+                log_refusal(&client, &error);
+                Ok(json_response(error.status(), error.body()))
+            };
+            // A request whose headers do not carry a valid signature is
+            // refused before any of its body is kept.
+            let checking = client.check_signature(IncomingRequest {
+                method: parts.method.clone(),
+                path: uri.path(),
+                raw_query: uri.query().unwrap_or_default(),
+                headers: &parts.headers,
+                body: IncomingBody::Exempt,
+                response: None,
+            });
+            let proof = match checking.await {
+                Ok(proof) => proof,
+                Err(error) => {
+                    // Nothing of the body is kept. It is discarded, within
+                    // bounds, so the sender sees the refusal.
+                    let _ = read_into(BoundedBody::discarding(MAX_BODY_BYTES), body).await;
+                    return refuse(error);
+                }
+            };
             let content_type = parts
                 .headers
                 .get(http::header::CONTENT_TYPE)
@@ -398,17 +410,20 @@ where
             };
 
             let lane = ResponseLane::new();
-            let verifying = client.verify_request(IncomingRequest {
-                method: parts.method.clone(),
-                path: uri.path(),
-                raw_query: uri.query().unwrap_or_default(),
-                headers: &parts.headers,
-                body: match &buffered {
-                    Some(bytes) => IncomingBody::Bytes(bytes),
-                    None => IncomingBody::Exempt,
+            let verifying = client.verify_checked(
+                proof,
+                IncomingRequest {
+                    method: parts.method.clone(),
+                    path: uri.path(),
+                    raw_query: uri.query().unwrap_or_default(),
+                    headers: &parts.headers,
+                    body: match &buffered {
+                        Some(bytes) => IncomingBody::Bytes(bytes),
+                        None => IncomingBody::Exempt,
+                    },
+                    response: Some(lane.clone()),
                 },
-                response: Some(lane.clone()),
-            });
+            );
             let context = match verifying.await {
                 Ok(context) => context,
                 Err(error) => return refuse(error),
@@ -427,7 +442,15 @@ where
             parts.extensions.insert(context.clone());
             let guard = ResponseGuard::new(&context);
 
-            let response = inner.call(Request::from_parts(parts, body)).await?;
+            let response = match inner.call(Request::from_parts(parts, body)).await {
+                Ok(response) => response,
+                Err(error) => {
+                    // The host answers an error as a failure: no result
+                    // reached the caller, so its usage is dropped.
+                    guard.fail();
+                    return Err(error);
+                }
+            };
             let (mut parts, body) = response.into_parts();
             // A complete body means the handler is done: usage it left on the
             // stream meter can still ride the response headers.
@@ -455,6 +478,7 @@ mod tests {
     use http_body_util::StreamBody;
 
     use super::*;
+    use crate::integration::DRAIN_BYTES;
 
     const LIMIT: usize = 4096;
 

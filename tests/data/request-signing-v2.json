@@ -1,0 +1,954 @@
+{
+  "version": 1,
+  "about": "Pure-function backend SDK wire contract v2 (FAR-2253). Reproduce every expectedCanonicalString and return `expected` (\"ok\" or the refusal code) for every vector, checking in this order: certificate against the pinned roots, signature, time window, body hash, key binding, then exact business/backend/environment. Reference: packages/contracts/src/request-signing-v2.ts. All keys and secrets are test values; seeds are given so any language can re-sign.",
+  "constants": {
+    "windowSeconds": 60,
+    "clockSkewSeconds": 5,
+    "certificateMaxLifetimeSeconds": 604800,
+    "maxKeyIds": 16,
+    "requestHeaders": {
+      "signature": "x-fs-signature-v2",
+      "certificate": "x-fs-certificate",
+      "keyIds": "x-fs-key-ids",
+      "environmentEpoch": "x-fs-environment-epoch",
+      "reportUrl": "x-fs-report-url"
+    },
+    "webhookHeaders": {
+      "signature": "x-fs-webhook-signature",
+      "certificate": "x-fs-certificate",
+      "webhookId": "x-fs-webhook-id",
+      "timestamp": "x-fs-webhook-timestamp",
+      "keyIds": "x-fs-key-ids"
+    },
+    "requestFields": [
+      "fs-request",
+      "method",
+      "path",
+      "query",
+      "body-hash",
+      "request-id",
+      "timestamp",
+      "business-id",
+      "backend-id",
+      "environment-id",
+      "environment-epoch",
+      "route-id",
+      "policy-version",
+      "context-hash",
+      "key-ids",
+      "report-url",
+      "certificate-kid"
+    ],
+    "webhookFields": [
+      "fs-webhook",
+      "webhook-id",
+      "timestamp",
+      "business-id",
+      "environment-id",
+      "event-type",
+      "body-hash",
+      "key-ids",
+      "certificate-kid"
+    ],
+    "certificateFields": [
+      "fs-certificate",
+      "purpose",
+      "kid",
+      "public-key",
+      "not-before",
+      "not-after",
+      "root-kid"
+    ]
+  },
+  "roots": [
+    {
+      "kid": "root-test-1",
+      "publicKey": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w"
+    },
+    {
+      "kid": "root-test-2",
+      "publicKey": "gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q"
+    }
+  ],
+  "testKeys": {
+    "roots": [
+      {
+        "kid": "root-test-1",
+        "seed": "0101010101010101010101010101010101010101010101010101010101010101",
+        "publicKey": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w"
+      },
+      {
+        "kid": "root-test-2",
+        "seed": "0202020202020202020202020202020202020202020202020202020202020202",
+        "publicKey": "gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q"
+      },
+      {
+        "kid": "root-test-9",
+        "seed": "0909090909090909090909090909090909090909090909090909090909090909",
+        "publicKey": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg"
+      }
+    ],
+    "request": {
+      "kid": "gw-request-test-1",
+      "seed": "0303030303030303030303030303030303030303030303030303030303030303",
+      "publicKey": "7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E"
+    },
+    "webhook": {
+      "kid": "core-webhook-test-1",
+      "seed": "0404040404040404040404040404040404040404040404040404040404040404",
+      "publicKey": "ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw"
+    }
+  },
+  "secrets": [
+    {
+      "name": "production",
+      "secret": "fsrt_live___79_Pv6-fj39vX08_Lx8O_u7ezr6uno5-bl5OPi4eA",
+      "keyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+    },
+    {
+      "name": "preview",
+      "secret": "fsrt_test_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "keyId": "8ea414cbb0f8fa9e8fef1b84290f42b85c0f1d26da4faf264efce43f82305cc3"
+    },
+    {
+      "name": "other",
+      "secret": "fsrt_test_WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
+      "keyId": "f07b0af65d5087f1c2608c2ac338ecf7ecda912b8e9547d5474a47210d894d12"
+    }
+  ],
+  "requests": [
+    {
+      "name": "ok",
+      "about": "A request signed for this process.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "XqZJc8niBvAcsQxx0sWeBf5Gw5TB9Itl9yw0zFUCnAXhK7cSa4lmxeEvT-KuS4UU3VZA4IJJ5YSDD04hL0LqAw",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "ok"
+    },
+    {
+      "name": "ok_next_root",
+      "about": "A certificate from the next pinned root.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTI._TJrv3q6p2DUbuDt205LL08GQAW0Xr-wiV5rzgKEc4ICD2VAskR4hbcxpuimJeTCCrA0UsInxLFsPur4VKvfCg",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "XqZJc8niBvAcsQxx0sWeBf5Gw5TB9Itl9yw0zFUCnAXhK7cSa4lmxeEvT-KuS4UU3VZA4IJJ5YSDD04hL0LqAw",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "ok"
+    },
+    {
+      "name": "ok_shared_key_preview",
+      "about": "One secret key shared by production and a preview: the preview process serves a request signed for the preview.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_pr_42",
+        "environmentEpoch": 1,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "8ea414cbb0f8fa9e8fef1b84290f42b85c0f1d26da4faf264efce43f82305cc3",
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "xXrUGNl8XaO_eXaDLxYwrCNH5rPbPt0FNKf3baFGcybdcF_cBt2XXIxM-plKlG3YVfLJwiAzE5vrPrwUAQm7DA",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_pr_42"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_pr_42\nenvironment-epoch:1\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584,8ea414cbb0f8fa9e8fef1b84290f42b85c0f1d26da4faf264efce43f82305cc3\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "ok"
+    },
+    {
+      "name": "ok_window_edge",
+      "about": "Timestamp exactly 65 s old (60 s window plus 5 s skew).",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999935,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "2FBT-f0jLkpwMg4EXGYAmZTNwqTAXPPwcL1s-7wlAkxakt85-XYTgpXojCiKwl4To8OmmPA_bQk8TO3xHt8CDA",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999935\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "ok"
+    },
+    {
+      "name": "ok_streaming",
+      "about": "A streaming request uses the STREAM body-hash sentinel.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "STREAM",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "eCLHsJeMpZ7eDWJy9LBgddbx-jLgmsCWo3K9Gr8rsUGOjR72qmhGme03Ji5bIQftfezcejAOaFm_v0FQ95GPDg",
+      "recomputedBodyHash": "STREAM",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:STREAM\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "ok"
+    },
+    {
+      "name": "unknown_root",
+      "about": "The certificate is signed by a root this release does not pin.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTk._-dIgBvuWvw7xnhTyrHUFhOmciS7xgF_sMDOLKT6UIe9YKPNjkFpgGv7AIO9YLoQRt0gTpUypjbyYEqsPFGhAQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "XqZJc8niBvAcsQxx0sWeBf5Gw5TB9Itl9yw0zFUCnAXhK7cSa4lmxeEvT-KuS4UU3VZA4IJJ5YSDD04hL0LqAw",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "unknown_platform_root"
+    },
+    {
+      "name": "webhook_certificate_for_request",
+      "about": "A webhook-purpose certificate cannot sign requests.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOndlYmhvb2sKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.96zvQl0cvz54i9gNN4fuW8gLn7Ah2lypT-F9GTL0CfGFIlS44lxUvQgzuUJRGitxO3mBfaE14enH-g88q7wmDw",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "XqZJc8niBvAcsQxx0sWeBf5Gw5TB9Itl9yw0zFUCnAXhK7cSa4lmxeEvT-KuS4UU3VZA4IJJ5YSDD04hL0LqAw",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "certificate_invalid"
+    },
+    {
+      "name": "tampered_certificate",
+      "about": "The certified public key was swapped after the root signed it.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6X1Jja09GcWd4MXRrLTNqTllDLWgyWkg5Nl9kckU4V08xd0xxeURYcDloZwpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "XqZJc8niBvAcsQxx0sWeBf5Gw5TB9Itl9yw0zFUCnAXhK7cSa4lmxeEvT-KuS4UU3VZA4IJJ5YSDD04hL0LqAw",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "certificate_invalid"
+    },
+    {
+      "name": "certificate_expired",
+      "about": "The certificate ended more than 5 s ago.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE3OTk5OTk5OTQKcm9vdC1raWQ6cm9vdC10ZXN0LTE.yH44ghENcy9Jyy_sqaTnVSLnnEM880RcC5GRYHmms8UJN_WHWLix4WNUzbLS-bX_9Efb-gvkW5Io6E8EdWS7DA",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999999,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "sincf9la4qMyIRYqwE3gWbsTeIztDFBjAfs2_h7kza9FlkLd5akUnGt-5XMBcD42ikqEh1dWRoiiwL-o51ipDQ",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999999\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "certificate_expired"
+    },
+    {
+      "name": "certificate_too_long",
+      "about": "A certificate valid for more than 7 days is refused.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDA2MDEyMDEKcm9vdC1raWQ6cm9vdC10ZXN0LTE.doMpA5AtA5m2bT7ztRbHd6QU-8WgEqGj_UXjl9XcTfNhcwUSJ6ixCadXU5ZEXeG0bsAKX10Y289GAfpu_SnhAw",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "XqZJc8niBvAcsQxx0sWeBf5Gw5TB9Itl9yw0zFUCnAXhK7cSa4lmxeEvT-KuS4UU3VZA4IJJ5YSDD04hL0LqAw",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "certificate_expired"
+    },
+    {
+      "name": "certificate_kid_mismatch",
+      "about": "The signed certificate kid differs from the presented certificate.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-2"
+      },
+      "signature": "NEkwUDJbqRnJH1d5H79BM680FMlU5dDOsvs5G6X8E5VmuV04ubqPiS0VDD2vgcdeX4Wo_uGk4YA7P9pAp9e8CQ",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-2",
+      "expected": "bad_signature"
+    },
+    {
+      "name": "wrong_signing_key",
+      "about": "Signed by a key the certificate does not vouch for.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "a0ZizxLXNxan0fsyCA7jIIN3rDCoLYfNrL2mT5sTv8qpqZFrGIbrSUAl_j0sbWeHpYozqV3IeihgYPZywLXRDg",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "bad_signature"
+    },
+    {
+      "name": "backend_rewritten",
+      "about": "The backend header was changed after signing, to match this process.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_other",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "XqZJc8niBvAcsQxx0sWeBf5Gw5TB9Itl9yw0zFUCnAXhK7cSa4lmxeEvT-KuS4UU3VZA4IJJ5YSDD04hL0LqAw",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_other",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_other\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "bad_signature"
+    },
+    {
+      "name": "key_ids_rewritten",
+      "about": "A key id was added after signing.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "f07b0af65d5087f1c2608c2ac338ecf7ecda912b8e9547d5474a47210d894d12",
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "XqZJc8niBvAcsQxx0sWeBf5Gw5TB9Itl9yw0zFUCnAXhK7cSa4lmxeEvT-KuS4UU3VZA4IJJ5YSDD04hL0LqAw",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "f07b0af65d5087f1c2608c2ac338ecf7ecda912b8e9547d5474a47210d894d12",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584,f07b0af65d5087f1c2608c2ac338ecf7ecda912b8e9547d5474a47210d894d12\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "bad_signature"
+    },
+    {
+      "name": "signature_expired",
+      "about": "Timestamp 66 s old.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999934,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "Wimc8ssDO0Zi4NKvWICEASOJYez-T8_S3ij23LkhwYsOwXWE6UCM57763y-qyFHCFskyQPZojwwq3vIwST8TBg",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999934\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "expired_signature"
+    },
+    {
+      "name": "signature_from_future",
+      "about": "Timestamp 6 s in the future.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1800000006,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "WPZe7oFSRLxKoSv9LFjL-tF0iEhbfQNqIQp2JEVYybV0jKlmeclOHUvY2NCFq8XzjzQyGyodVVy4BiBWR3NdBg",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1800000006\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "expired_signature"
+    },
+    {
+      "name": "body_hash_mismatch",
+      "about": "The body differs from the signed hash.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "XqZJc8niBvAcsQxx0sWeBf5Gw5TB9Itl9yw0zFUCnAXhK7cSa4lmxeEvT-KuS4UU3VZA4IJJ5YSDD04hL0LqAw",
+      "recomputedBodyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "body_hash_mismatch"
+    },
+    {
+      "name": "key_not_authorized",
+      "about": "This process's key is not among the signed key ids.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "XqZJc8niBvAcsQxx0sWeBf5Gw5TB9Itl9yw0zFUCnAXhK7cSa4lmxeEvT-KuS4UU3VZA4IJJ5YSDD04hL0LqAw",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "f07b0af65d5087f1c2608c2ac338ecf7ecda912b8e9547d5474a47210d894d12",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "key_not_authorized"
+    },
+    {
+      "name": "wrong_backend",
+      "about": "Signed for another backend of the same business.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "XqZJc8niBvAcsQxx0sWeBf5Gw5TB9Itl9yw0zFUCnAXhK7cSa4lmxeEvT-KuS4UU3VZA4IJJ5YSDD04hL0LqAw",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_worker",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "backend_mismatch"
+    },
+    {
+      "name": "wrong_environment",
+      "about": "A production process receives a request signed for a preview.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_pr_42",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "8ea414cbb0f8fa9e8fef1b84290f42b85c0f1d26da4faf264efce43f82305cc3",
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "LEeQ3HN4qRMgLTzUIlDo5eViP8FHs-sWXuRZVbffzU0K4O1njzSCBupZ48bWU3MTr3V8BbojnMwuVVuoa4FSAw",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_pr_42\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584,8ea414cbb0f8fa9e8fef1b84290f42b85c0f1d26da4faf264efce43f82305cc3\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "environment_mismatch"
+    },
+    {
+      "name": "wrong_business",
+      "about": "A process that pins its business receives another business's request.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmd3LXJlcXVlc3QtdGVzdC0xCnB1YmxpYy1rZXk6N1Vrb3hpalJ3c2JxNlFNNGtGbVZZU2xaSnpwY1lfazJOc0ZHRkt5SE45RQpub3QtYmVmb3JlOjE3OTk5OTY0MDAKbm90LWFmdGVyOjE4MDAwODY0MDAKcm9vdC1raWQ6cm9vdC10ZXN0LTE.V847fNn3VgPWQP5yepXmuxmPJ5jjPqw55KAlx1iRzKgGQOwMv7r2EGaC71DYc6Ki_4QYzZVTdzDzFGYfPUuSCQ",
+      "signed": {
+        "method": "POST",
+        "path": "/v1/widgets",
+        "query": "limit=10&cursor=a%20b",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "requestId": "req_01JTESTVECTOR",
+        "timestamp": 1799999990,
+        "businessId": "biz_test_1",
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "environmentEpoch": 3,
+        "routeId": "rt_test_widgets_create",
+        "policyVersion": "pv_7",
+        "contextHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "reportUrl": "https://usage.example.test/v1/report",
+        "certificateKid": "gw-request-test-1"
+      },
+      "signature": "XqZJc8niBvAcsQxx0sWeBf5Gw5TB9Itl9yw0zFUCnAXhK7cSa4lmxeEvT-KuS4UU3VZA4IJJ5YSDD04hL0LqAw",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "configured": {
+        "backendId": "be_test_api",
+        "environmentId": "env_test_production",
+        "businessId": "biz_test_2"
+      },
+      "expectedCanonicalString": "fs-request:2\nmethod:POST\npath:/v1/widgets\nquery:limit=10&cursor=a%20b\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nrequest-id:req_01JTESTVECTOR\ntimestamp:1799999990\nbusiness-id:biz_test_1\nbackend-id:be_test_api\nenvironment-id:env_test_production\nenvironment-epoch:3\nroute-id:rt_test_widgets_create\npolicy-version:pv_7\ncontext-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\nreport-url:https://usage.example.test/v1/report\ncertificate-kid:gw-request-test-1",
+      "expected": "business_mismatch"
+    }
+  ],
+  "webhooks": [
+    {
+      "name": "ok",
+      "about": "A delivery signed for this key.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOndlYmhvb2sKa2lkOmNvcmUtd2ViaG9vay10ZXN0LTEKcHVibGljLWtleTp5cE9zRndVWWNISFdlNFBIX3c3LWdRam83RVV3VjExM0pvZVRNOXZhdm53Cm5vdC1iZWZvcmU6MTc5OTk5NjQwMApub3QtYWZ0ZXI6MTgwMDA4NjQwMApyb290LWtpZDpyb290LXRlc3QtMQ.W5631KFat873Sa7DBkSvD58-qAxHLoxPzGH0rID5-NW68P_EBRpq_1f7zPCzt-i09qzUqlpfl2RkndY8efB8Bw",
+      "signed": {
+        "webhookId": "wh_01JTESTVECTOR",
+        "timestamp": 1799999995,
+        "businessId": "biz_test_1",
+        "environmentId": "env_test_production",
+        "eventType": "subscription.updated",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "certificateKid": "core-webhook-test-1"
+      },
+      "signature": "MzlGYap8QuE06F4S8nEQBt91IP5btDjeh_AR7f-sjSMI6kbv2cdlpVt8kil_VnzSaanjWX-OZ-rqM6IJPF3cDA",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "expectedCanonicalString": "fs-webhook:2\nwebhook-id:wh_01JTESTVECTOR\ntimestamp:1799999995\nbusiness-id:biz_test_1\nenvironment-id:env_test_production\nevent-type:subscription.updated\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\ncertificate-kid:core-webhook-test-1",
+      "expected": "ok"
+    },
+    {
+      "name": "request_certificate_for_webhook",
+      "about": "A request-purpose certificate cannot sign webhooks.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOnJlcXVlc3QKa2lkOmNvcmUtd2ViaG9vay10ZXN0LTEKcHVibGljLWtleTp5cE9zRndVWWNISFdlNFBIX3c3LWdRam83RVV3VjExM0pvZVRNOXZhdm53Cm5vdC1iZWZvcmU6MTc5OTk5NjQwMApub3QtYWZ0ZXI6MTgwMDA4NjQwMApyb290LWtpZDpyb290LXRlc3QtMQ.6nLeYL6g2fyq-CBAzYVn5AJEltG_57B3tNO60FTQ7Smyzksdb5pJVqeSwi8UmmKnWaVlN8-EijjiZRaPsb1uCg",
+      "signed": {
+        "webhookId": "wh_01JTESTVECTOR",
+        "timestamp": 1799999995,
+        "businessId": "biz_test_1",
+        "environmentId": "env_test_production",
+        "eventType": "subscription.updated",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "certificateKid": "core-webhook-test-1"
+      },
+      "signature": "MzlGYap8QuE06F4S8nEQBt91IP5btDjeh_AR7f-sjSMI6kbv2cdlpVt8kil_VnzSaanjWX-OZ-rqM6IJPF3cDA",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "expectedCanonicalString": "fs-webhook:2\nwebhook-id:wh_01JTESTVECTOR\ntimestamp:1799999995\nbusiness-id:biz_test_1\nenvironment-id:env_test_production\nevent-type:subscription.updated\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\ncertificate-kid:core-webhook-test-1",
+      "expected": "certificate_invalid"
+    },
+    {
+      "name": "key_not_authorized",
+      "about": "Delivered to a backend whose key is not listed.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOndlYmhvb2sKa2lkOmNvcmUtd2ViaG9vay10ZXN0LTEKcHVibGljLWtleTp5cE9zRndVWWNISFdlNFBIX3c3LWdRam83RVV3VjExM0pvZVRNOXZhdm53Cm5vdC1iZWZvcmU6MTc5OTk5NjQwMApub3QtYWZ0ZXI6MTgwMDA4NjQwMApyb290LWtpZDpyb290LXRlc3QtMQ.W5631KFat873Sa7DBkSvD58-qAxHLoxPzGH0rID5-NW68P_EBRpq_1f7zPCzt-i09qzUqlpfl2RkndY8efB8Bw",
+      "signed": {
+        "webhookId": "wh_01JTESTVECTOR",
+        "timestamp": 1799999995,
+        "businessId": "biz_test_1",
+        "environmentId": "env_test_production",
+        "eventType": "subscription.updated",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "certificateKid": "core-webhook-test-1"
+      },
+      "signature": "MzlGYap8QuE06F4S8nEQBt91IP5btDjeh_AR7f-sjSMI6kbv2cdlpVt8kil_VnzSaanjWX-OZ-rqM6IJPF3cDA",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "f07b0af65d5087f1c2608c2ac338ecf7ecda912b8e9547d5474a47210d894d12",
+      "expectedCanonicalString": "fs-webhook:2\nwebhook-id:wh_01JTESTVECTOR\ntimestamp:1799999995\nbusiness-id:biz_test_1\nenvironment-id:env_test_production\nevent-type:subscription.updated\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\ncertificate-kid:core-webhook-test-1",
+      "expected": "key_not_authorized"
+    },
+    {
+      "name": "expired",
+      "about": "Timestamp 66 s old.",
+      "now": 1800000000,
+      "certificate": "ZnMtY2VydGlmaWNhdGU6MQpwdXJwb3NlOndlYmhvb2sKa2lkOmNvcmUtd2ViaG9vay10ZXN0LTEKcHVibGljLWtleTp5cE9zRndVWWNISFdlNFBIX3c3LWdRam83RVV3VjExM0pvZVRNOXZhdm53Cm5vdC1iZWZvcmU6MTc5OTk5NjQwMApub3QtYWZ0ZXI6MTgwMDA4NjQwMApyb290LWtpZDpyb290LXRlc3QtMQ.W5631KFat873Sa7DBkSvD58-qAxHLoxPzGH0rID5-NW68P_EBRpq_1f7zPCzt-i09qzUqlpfl2RkndY8efB8Bw",
+      "signed": {
+        "webhookId": "wh_01JTESTVECTOR",
+        "timestamp": 1799999934,
+        "businessId": "biz_test_1",
+        "environmentId": "env_test_production",
+        "eventType": "subscription.updated",
+        "bodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+        "keyIds": [
+          "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584"
+        ],
+        "certificateKid": "core-webhook-test-1"
+      },
+      "signature": "UoKJruEmF_s_5AUwhzpX12kodplr6OScH3_1AZvxmkrVTuEammX2NPtN9pcwxWSuqOA2mGiZmBZ1fxMxb874Dg",
+      "recomputedBodyHash": "8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0",
+      "ownKeyId": "6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584",
+      "expectedCanonicalString": "fs-webhook:2\nwebhook-id:wh_01JTESTVECTOR\ntimestamp:1799999934\nbusiness-id:biz_test_1\nenvironment-id:env_test_production\nevent-type:subscription.updated\nbody-hash:8b1a9953c4611296a827abf8c47804d7c1e2b6f6b4c1d1e0c0e0c0e0c0e0c0e0\nkey-ids:6e4d96d04891564a3534c414bdef34e1054b8dcb499fcce79b1b8dc4582e5584\ncertificate-kid:core-webhook-test-1",
+      "expected": "expired_signature"
+    }
+  ]
+}

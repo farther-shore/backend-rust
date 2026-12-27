@@ -1,9 +1,10 @@
 //! Platform webhooks: subscription, payment, balance and customer events the
 //! platform delivers to your backend.
 //!
-//! Deliveries are signed with the [Standard Webhooks](https://www.standardwebhooks.com)
-//! scheme. The framework integrations receive them on [`WEBHOOK_PATH`] and
-//! run the handlers you register:
+//! Deliveries are signed by the platform the way requests are, for the same
+//! secret key: there is no webhook secret to store or rotate. The framework
+//! integrations receive them on [`WEBHOOK_PATH`] and run the handlers you
+//! register:
 //!
 //! ```no_run
 //! use farthershore_backend::webhooks::Webhooks;
@@ -40,159 +41,65 @@ use serde::Serialize;
 
 use crate::error::Error;
 use crate::http_client::{BoxError, Clock};
-use crate::names;
 use crate::platform::Environment;
 use crate::request::Headers;
+use crate::signing::{Checker, PlatformRoot, PINNED_PLATFORM_ROOTS};
 use crate::usage::BoxFuture;
 use crate::vocabulary::ErrorCode;
 pub use crate::vocabulary::{
     WebhookClaim, WebhookEventType, WebhookOutcome, WebhookVerifyError, WEBHOOK_PATH,
 };
+use crate::warning::{contain, contain_future, default_warn, safe_warn, Warn};
 use crate::webhook_envelope::{envelope_is_well_formed, environment_label, text};
+pub use crate::webhook_signature::VerifiedWebhook;
+use crate::webhook_signature::{verify_delivery, DeliveryHeaders};
 pub use crate::webhook_types::WebhookRejectionReason;
-use crate::wire;
+use crate::{signing, wire};
 
 /// The default cap on a delivery body (1 MiB).
 pub const WEBHOOK_MAX_BODY_BYTES: usize = 1024 * 1024;
 
-/// Deliveries whose timestamp is further than this from now are refused.
-pub const WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS: u64 = 300;
-
-const SECRET_PREFIX: &str = "fswh_";
-const LEGACY_SECRET_PREFIX: &str = "whsec_";
-const SIGNATURE_PREFIX: &str = "v1,";
-
-/// A delivery whose signature and timestamp were accepted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct VerifiedWebhook {
-    /// The delivery id, stable across retries.
-    pub id: String,
-    /// When this attempt was signed, in unix seconds.
-    pub timestamp: u64,
-}
-
-/// The three signature headers of one delivery.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct DeliveryHeaders {
-    id: String,
-    timestamp: String,
-    signature: String,
-}
-
-impl DeliveryHeaders {
-    pub(crate) fn read(headers: &dyn Headers) -> Self {
-        let get = |name: &str| headers.get(name).unwrap_or_default().to_owned();
-        Self {
-            id: get(names::HEADER_WEBHOOK_ID),
-            timestamp: get(names::HEADER_WEBHOOK_TIMESTAMP),
-            signature: get(names::HEADER_WEBHOOK_SIGNATURE),
-        }
-    }
-}
-
-/// Resolves a secret to its HMAC key. `fswh_` (and `whsec_`) secrets are
-/// base64 after the prefix; anything else is used as raw bytes. An empty key
-/// is refused: anyone could reproduce it.
-fn secret_key_bytes(secret: &str) -> Option<Vec<u8>> {
-    let key = match secret
-        .strip_prefix(SECRET_PREFIX)
-        .or_else(|| secret.strip_prefix(LEGACY_SECRET_PREFIX))
-    {
-        Some(encoded) => wire::decode_standard_base64(encoded)?,
-        None => secret.as_bytes().to_vec(),
-    };
-    if key.is_empty() {
-        return None;
-    }
-    Some(key)
-}
-
-fn signed_content(id: &str, timestamp: u64, body: &[u8]) -> Vec<u8> {
-    let mut content = format!("{id}.{timestamp}.").into_bytes();
-    content.extend_from_slice(body);
-    content
-}
-
-#[cfg(any(test, feature = "testing"))]
-pub(crate) fn signature_header(secrets: &[&str], id: &str, timestamp: u64, body: &[u8]) -> String {
-    let content = signed_content(id, timestamp, body);
-    secrets
-        .iter()
-        .filter_map(|secret| secret_key_bytes(secret))
-        .map(|key| {
-            format!(
-                "{SIGNATURE_PREFIX}{}",
-                wire::hmac_standard_base64(&key, &content)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-pub(crate) fn verify_delivery<S: AsRef<str>>(
-    delivery: &DeliveryHeaders,
-    body: &[u8],
-    secrets: &[S],
-    now: SystemTime,
-) -> Result<VerifiedWebhook, WebhookVerifyError> {
-    if delivery.id.is_empty() || delivery.timestamp.is_empty() || delivery.signature.is_empty() {
-        return Err(WebhookVerifyError::MissingHeaders);
-    }
-    let digits =
-        delivery.timestamp.len() <= 12 && delivery.timestamp.bytes().all(|b| b.is_ascii_digit());
-    let timestamp: u64 = delivery
-        .timestamp
-        .parse()
-        .ok()
-        .filter(|_| digits)
-        .ok_or(WebhookVerifyError::InvalidTimestamp)?;
-    let now = now
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    if now.abs_diff(timestamp) > WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS {
-        return Err(WebhookVerifyError::TimestampOutOfTolerance);
-    }
-    let presented: Vec<Vec<u8>> = delivery
-        .signature
-        .split(' ')
-        .filter_map(|entry| entry.strip_prefix(SIGNATURE_PREFIX))
-        .filter_map(wire::decode_standard_base64)
-        .collect();
-    let content = signed_content(&delivery.id, timestamp, body);
-    let matched = secrets
-        .iter()
-        .filter_map(|secret| secret_key_bytes(secret.as_ref()))
-        .any(|key| {
-            presented
-                .iter()
-                .any(|candidate| wire::hmac_matches(&key, &content, candidate))
-        });
-    if matched {
-        Ok(VerifiedWebhook {
-            id: delivery.id.clone(),
-            timestamp,
-        })
-    } else {
-        Err(WebhookVerifyError::NoMatchingSignature)
-    }
-}
-
-/// Checks one delivery's signature and timestamp. This is the low-level
-/// check; [`Webhooks`] adds parsing and routing on top.
+/// Checks one delivery's signature and timestamp, with no client. This is
+/// the low-level check; [`Webhooks`] adds parsing and routing on top.
 ///
-/// Any matching `v1,` signature passes, and every secret is tried, so pass
-/// the current and the previous secret while rolling a rotation. The
-/// comparison is constant-time.
-pub fn verify_webhook<S: AsRef<str>>(
+/// `body` is the raw body, exactly as received. `secret_key` is this
+/// backend's `FS_SECRET_KEY`: the platform names the keys each delivery is
+/// for. `roots` is [`PINNED_PLATFORM_ROOTS`], except in a test that signs
+/// deliveries with [`testing`](crate::testing) and passes its roots.
+///
+/// It says nothing about which business or environment the delivery is for:
+/// read both from the body, once it has passed.
+///
+/// ```
+/// use farthershore_backend::webhooks::{verify_webhook, WebhookVerifyError};
+/// use farthershore_backend::PINNED_PLATFORM_ROOTS;
+///
+/// fn accept(
+///     headers: &http::HeaderMap,
+///     body: &[u8],
+///     secret_key: &str,
+/// ) -> Result<String, WebhookVerifyError> {
+///     let verified = verify_webhook(headers, body, secret_key, PINNED_PLATFORM_ROOTS)?;
+///     Ok(verified.id)
+/// }
+/// ```
+///
+/// # Errors
+///
+/// A [`WebhookVerifyError`], which says why and which status to answer with.
+/// Roots that hold no usable key accept nothing.
+pub fn verify_webhook(
     headers: &dyn Headers,
     body: &[u8],
-    secrets: &[S],
+    secret_key: &str,
+    roots: &[PlatformRoot],
 ) -> Result<VerifiedWebhook, WebhookVerifyError> {
+    let checker = Checker::new(roots, signing::key_id(secret_key))
+        .map_err(|_| WebhookVerifyError::NoMatchingSignature)?;
     verify_delivery(
         &DeliveryHeaders::read(headers),
         body,
-        secrets,
+        &checker,
         SystemTime::now(),
     )
 }
@@ -460,17 +367,33 @@ type Handler = Arc<
     dyn Fn(WebhookEvent, WebhookDelivery) -> BoxFuture<'static, Result<(), BoxError>> + Send + Sync,
 >;
 
+/// Runs a handler or a store call. A panic is a failure like any other, and
+/// the error is its text, for the log.
+async fn attempt<T>(call: impl Future<Output = Result<T, BoxError>>) -> Result<T, String> {
+    match contain_future(call).await? {
+        Ok(value) => Ok(value),
+        // Printing the error runs builder code too.
+        Err(error) => Err(contain(move || error.to_string()).unwrap_or_else(|panicked| panicked)),
+    }
+}
+
 /// Handlers for platform webhooks.
 ///
+/// A handler or store that fails is logged as a warning with the delivery id,
+/// the event type and the error: through the client's
+/// [`on_warning`](crate::ClientBuilder::on_warning), or the `log` crate when
+/// used with no client.
+///
 /// Pass it to [`ClientBuilder::webhooks`](crate::ClientBuilder::webhooks) and
-/// the framework integrations receive deliveries on [`WEBHOOK_PATH`], using
-/// signing secrets loaded with your secret key. To receive on a route of your
-/// own, with no client, set the endpoint's secret with
-/// [`secret`](Self::secret) and call [`handle`](Self::handle).
+/// the framework integrations receive deliveries on [`WEBHOOK_PATH`] and
+/// check them with the client's secret key. To receive on a route of your
+/// own, with no client, set the key with [`secret_key`](Self::secret_key) and
+/// call [`handle`](Self::handle).
 #[derive(Clone)]
 #[must_use]
 pub struct Webhooks {
-    pub(crate) secrets: Vec<String>,
+    secret_key: Option<String>,
+    roots: Option<Vec<PlatformRoot>>,
     handlers: HashMap<WebhookEventType, Handler>,
     on_unknown: Option<Handler>,
     on_rejected: Option<RejectionObserver>,
@@ -478,12 +401,14 @@ pub struct Webhooks {
     store: Option<Arc<dyn WebhookStore>>,
     pub(crate) max_body_bytes: usize,
     pub(crate) clock: Clock,
+    pub(crate) warn: Warn,
 }
 
 impl Default for Webhooks {
     fn default() -> Self {
         Self {
-            secrets: Vec::new(),
+            secret_key: None,
+            roots: None,
             handlers: HashMap::new(),
             on_unknown: None,
             on_rejected: None,
@@ -491,6 +416,7 @@ impl Default for Webhooks {
             store: None,
             max_body_bytes: WEBHOOK_MAX_BODY_BYTES,
             clock: Arc::new(SystemTime::now),
+            warn: default_warn(),
         }
     }
 }
@@ -512,17 +438,25 @@ impl Webhooks {
         Self::default()
     }
 
-    /// Adds an accepted signing secret (`fswh_…`). Add the current and the
-    /// previous secret while rolling a rotation. With no secret, the client
-    /// loads the endpoint's secrets from the platform.
-    pub fn secret(mut self, secret: impl Into<String>) -> Self {
-        self.secrets.push(secret.into());
+    /// Sets the secret key [`handle`](Self::handle) checks deliveries with:
+    /// this backend's `FS_SECRET_KEY`. A [`Client`](crate::Client) uses its
+    /// own key instead.
+    pub fn secret_key(mut self, key: impl Into<String>) -> Self {
+        self.secret_key = Some(key.into());
+        self
+    }
+
+    /// Replaces the platform roots [`handle`](Self::handle) trusts, for tests
+    /// only: pass the roots of the [`testing`](crate::testing) platform. A
+    /// [`Client`](crate::Client) uses its own roots instead.
+    pub fn trusted_roots(mut self, roots: impl IntoIterator<Item = PlatformRoot>) -> Self {
+        self.roots = Some(roots.into_iter().collect());
         self
     }
 
     /// Runs `handler` for one event type, such as
     /// [`WebhookEventType::PaymentFailed`]. Return an error and the platform
-    /// retries the delivery.
+    /// retries the delivery. A handler that panics counts as one that failed.
     pub fn on<F, Fut>(mut self, event_type: WebhookEventType, handler: F) -> Self
     where
         F: Fn(WebhookEvent, WebhookDelivery) -> Fut + Send + Sync + 'static,
@@ -567,15 +501,21 @@ impl Webhooks {
         self
     }
 
+    /// Tells the observers about an answer that is already settled. One that
+    /// panics cannot change it.
     pub(crate) fn observe(&self, response: WebhookResponse) -> WebhookResponse {
-        match (response.outcome(), &self.on_rejected, &self.on_duplicate) {
-            (Outcome::Rejected(reason), Some(observer), _) => observer(&WebhookRejection {
-                reason: *reason,
-                status: response.status,
-            }),
-            (Outcome::Duplicate { id, event_type }, _, Some(observer)) => observer(id, *event_type),
-            _ => {}
-        }
+        let _ = contain(
+            || match (response.outcome(), &self.on_rejected, &self.on_duplicate) {
+                (Outcome::Rejected(reason), Some(observer), _) => observer(&WebhookRejection {
+                    reason: *reason,
+                    status: response.status,
+                }),
+                (Outcome::Duplicate { id, event_type }, _, Some(observer)) => {
+                    observer(id, *event_type);
+                }
+                _ => {}
+            },
+        );
         response
     }
 
@@ -592,23 +532,10 @@ impl Webhooks {
         self
     }
 
-    pub(crate) fn validate(&self) -> Result<(), Error> {
-        if self
-            .secrets
-            .iter()
-            .all(|secret| secret_key_bytes(secret).is_some())
-        {
-            return Ok(());
-        }
-        Err(Error::new(
-            ErrorCode::InvalidConfiguration,
-            format!("a configured webhook signing secret is empty or malformed: expected a non-empty {SECRET_PREFIX} secret"),
-        ))
-    }
-
-    /// Verifies one delivery with the secrets set by
-    /// [`secret`](Self::secret) and runs its handler. Never fails: the
-    /// response says what happened.
+    /// Verifies one delivery with the key set by
+    /// [`secret_key`](Self::secret_key) and runs its handler. Never fails:
+    /// the response says what happened. Without a usable key it answers 503
+    /// `webhook_secret_missing`, so the platform delivers again later.
     pub fn handle(
         &self,
         headers: &dyn Headers,
@@ -617,16 +544,25 @@ impl Webhooks {
         let delivery = DeliveryHeaders::read(headers);
         let webhooks = self.clone();
         async move {
-            if webhooks.secrets.is_empty() || webhooks.validate().is_err() {
-                return secret_missing();
-            }
+            let Some(checker) = webhooks.checker() else {
+                return WebhookResponse::error(ErrorCode::WebhookSecretMissing);
+            };
             if body.len() > webhooks.max_body_bytes {
                 return webhooks.observe(WebhookResponse::payload_too_large());
             }
-            let verified = verify_delivery(&delivery, &body, &webhooks.secrets, (webhooks.clock)());
+            let verified = verify_delivery(&delivery, &body, &checker, (webhooks.clock)());
             let response = webhooks.dispatch(verified, &body).await;
             webhooks.observe(response)
         }
+    }
+
+    fn checker(&self) -> Option<Checker> {
+        let key = self
+            .secret_key
+            .as_deref()
+            .filter(|key| wire::secret_key_is_valid(key))?;
+        let roots = self.roots.as_deref().unwrap_or(PINNED_PLATFORM_ROOTS);
+        Checker::new(roots, signing::key_id(key)).ok()
     }
 
     pub(crate) async fn dispatch(
@@ -651,7 +587,7 @@ impl Webhooks {
         ) else {
             return invalid();
         };
-        // The signed webhook-id and the body id must agree: a mismatch is a
+        // The signed delivery id and the body id must agree: a mismatch is a
         // re-wrapped body, not a platform delivery.
         if id != verified.id {
             return invalid();
@@ -663,10 +599,20 @@ impl Webhooks {
             }
         }
 
+        let warn = |step: &str, error: &str| {
+            safe_warn(
+                &self.warn,
+                &format!("[farthershore] webhook {step} failed for {event_type} {id}: {error}"),
+            );
+        };
+
         let mut token = None;
         if let Some(store) = &self.store {
-            match store.claim(id).await {
-                Err(_) => return WebhookResponse::failed(ErrorCode::StoreUnavailable, id),
+            match attempt(async { store.claim(id).await }).await {
+                Err(error) => {
+                    warn("store claim", &error);
+                    return WebhookResponse::failed(ErrorCode::StoreUnavailable, id);
+                }
                 Ok(WebhookClaim::Processed) => return WebhookResponse::duplicate(id, known),
                 Ok(WebhookClaim::InFlight) => {
                     return WebhookResponse::failed(ErrorCode::InFlight, id)
@@ -679,7 +625,10 @@ impl Webhooks {
             if let (Some(store), Some(token)) = (&self.store, &token) {
                 // A failing store means a later retry may run the handler
                 // once more, never that this delivery is lost.
-                let _ = store.settle(id, token, outcome).await;
+                if let Err(error) = attempt(async { store.settle(id, token, outcome).await }).await
+                {
+                    warn("store settle", &error);
+                }
             }
         };
 
@@ -702,25 +651,31 @@ impl Webhooks {
         };
 
         let Some(known) = known else {
+            let mut handled = Ok(());
             if let Some(handler) = &self.on_unknown {
-                // Always acknowledged: a newer platform's event must not
-                // turn into a retry storm.
-                let _ = handler(event, delivery).await;
+                handled = attempt(async { handler(event, delivery).await }).await;
             }
+            // Always acknowledged: a newer platform's event must not turn
+            // into a retry storm.
             settle(WebhookSettlement::Processed).await;
+            if let Err(error) = handled {
+                warn("handler", &error);
+            }
             return WebhookResponse::acknowledged(WebhookOutcome::UnknownType, id);
         };
         let Some(handler) = self.handlers.get(&known) else {
             settle(WebhookSettlement::Processed).await;
             return WebhookResponse::acknowledged(WebhookOutcome::Ignored, id);
         };
-        match handler(event, delivery).await {
+        match attempt(async { handler(event, delivery).await }).await {
             Ok(()) => {
                 settle(WebhookSettlement::Processed).await;
                 WebhookResponse::acknowledged(WebhookOutcome::Handled, id)
             }
-            Err(_) => {
+            Err(error) => {
+                // Drop the claim, so the retry runs it again.
                 settle(WebhookSettlement::Release).await;
+                warn("handler", &error);
                 WebhookResponse::failed(ErrorCode::HandlerError, id)
             }
         }
@@ -779,8 +734,6 @@ struct Refusal<'a> {
     error: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<&'a str>,
 }
 
 /// The body of an accepted delivery.
@@ -811,20 +764,20 @@ impl WebhookResponse {
         };
         Self {
             outcome,
-            ..Self::refusal(status, reason.as_str(), None, None)
+            ..Self::refusal(status, reason.as_str(), None)
         }
     }
 
-    fn refusal(status: StatusCode, error: &str, id: Option<&str>, message: Option<&str>) -> Self {
-        Self::json(status, &Refusal { error, id, message })
+    fn refusal(status: StatusCode, error: &str, id: Option<&str>) -> Self {
+        Self::json(status, &Refusal { error, id })
     }
 
     fn error(code: ErrorCode) -> Self {
-        Self::refusal(status_of(code), code.as_str(), None, None)
+        Self::refusal(status_of(code), code.as_str(), None)
     }
 
     pub(crate) fn failed(code: ErrorCode, id: &str) -> Self {
-        Self::refusal(status_of(code), code.as_str(), Some(id), None)
+        Self::refusal(status_of(code), code.as_str(), Some(id))
     }
 
     pub(crate) fn acknowledged(outcome: WebhookOutcome, id: &str) -> Self {
@@ -882,7 +835,7 @@ impl WebhookResponse {
         if code.status() == Some(error.status()) {
             return Self::rejected(code.into());
         }
-        Self::refusal(error.status(), code.as_str(), None, None)
+        Self::refusal(error.status(), code.as_str(), None)
     }
 }
 
@@ -894,23 +847,8 @@ fn status_of(code: ErrorCode) -> StatusCode {
     }
 }
 
-pub(crate) fn secret_missing() -> WebhookResponse {
-    let code = ErrorCode::WebhookSecretMissing;
-    WebhookResponse::refusal(
-        status_of(code),
-        code.as_str(),
-        None,
-        Some("No webhook signing secret is available for this key. Bind a backend URL or create a webhook endpoint within the key's scope."),
-    )
-}
-
-pub(crate) fn secrets_unavailable() -> WebhookResponse {
-    WebhookResponse::error(ErrorCode::WebhookSecretsUnavailable)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::webhook_envelope::parse_rfc3339;
 
     #[test]
@@ -977,16 +915,5 @@ mod tests {
         );
         assert!(parse_rfc3339("2026-02-28T23:59:59.999Z").is_some());
         assert!(parse_rfc3339("2026-04-30T23:59:59Z").is_some());
-    }
-
-    #[test]
-    fn an_empty_signing_key_is_refused() {
-        assert!(secret_key_bytes("").is_none());
-        assert!(secret_key_bytes("fswh_").is_none());
-        assert!(secret_key_bytes("fswh_!!!").is_none());
-        assert_eq!(secret_key_bytes("fswh_AQID"), Some(vec![1, 2, 3]));
-        assert_eq!(secret_key_bytes("whsec_AQID"), Some(vec![1, 2, 3]));
-        assert_eq!(secret_key_bytes("legacy"), Some(b"legacy".to_vec()));
-        assert!(Webhooks::new().secret("fswh_").validate().is_err());
     }
 }

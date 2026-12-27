@@ -12,7 +12,7 @@ use farthershore_backend::webhooks::{
 };
 use farthershore_backend::{
     BackgroundUsageStopReason, CredentialKind, EnvironmentKind, ErrorCode, MemberVia, ReplayMode,
-    SubjectKind, Transport, SECRET_KEY_ENV, WEBHOOK_PATH,
+    SignatureRefusalReason, SubjectKind, Transport, SECRET_KEY_ENV, WEBHOOK_PATH,
 };
 use serde_json::Value;
 
@@ -72,6 +72,10 @@ fn every_value_set_has_exactly_the_shared_members() {
             names(EnvironmentKind::ALL, EnvironmentKind::as_str),
         ),
         ("ReplayMode", names(ReplayMode::ALL, ReplayMode::as_str)),
+        (
+            "SignatureRefusalReason",
+            names(SignatureRefusalReason::ALL, SignatureRefusalReason::as_str),
+        ),
         (
             "WebhookClaimState",
             claims

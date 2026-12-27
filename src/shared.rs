@@ -10,13 +10,14 @@ use crate::error::Error;
 use crate::http_client::{Api, Clock, PlatformError};
 use crate::names;
 use crate::nonce::{NonceStore, RefreshLimiter};
-use crate::platform::{Config, ConfigCache, Environment, EnvironmentSelector, KeyCache};
+use crate::platform::{ConfigCache, Environment, EnvironmentSelector};
+use crate::signing::Checker;
 use crate::usage::{BoxFuture, Measurement, PostStreamEvent, ReportError, Units};
 use crate::vocabulary::{ErrorCode, Transport};
 use crate::webhooks::Webhooks;
 use crate::wire;
 
-const HEALTH_DEADLINE: Duration = Duration::from_secs(5);
+const RUNTIME_DEADLINE: Duration = Duration::from_secs(5);
 const POST_STREAM_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 
@@ -28,15 +29,16 @@ pub(crate) struct Shared {
     pub secret_key: String,
     pub api_url: String,
     pub instance_id: Option<String>,
-    pub environments: Option<Vec<EnvironmentSelector>>,
+    pub environment: Option<EnvironmentSelector>,
+    pub base_path: Option<String>,
+    pub signatures: Checker,
     pub api: Api,
     pub nonces: Arc<dyn NonceStore>,
     pub shared_nonces: bool,
     pub warn: Warn,
     pub clock: Clock,
-    pub config: ConfigCache,
+    pub config: Arc<ConfigCache>,
     pub limiter: RefreshLimiter,
-    pub keys: OnceLock<KeyCache>,
     pub retry_delays: Vec<Duration>,
     pub pending: AtomicUsize,
     pub idle: Notify,
@@ -45,36 +47,38 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// Refuses an environment outside the ones this client was limited to
+    /// Refuses an environment other than the one this client was limited to
     /// in code. The secret key's own scope is checked separately, first.
-    pub(crate) fn check_serves(&self, environment: &Environment) -> Result<(), Error> {
-        let Some(selectors) = &self.environments else {
+    /// `known` is every environment in the configuration.
+    pub(crate) fn check_serves(
+        &self,
+        environment: &Environment,
+        known: &[Environment],
+    ) -> Result<(), Error> {
+        let mismatch = |message| Err(Error::new(ErrorCode::EnvironmentMismatch, message));
+        let Some(selector) = &self.environment else {
             return Ok(());
         };
-        if selectors
-            .iter()
-            .any(|selector| selector.matches(environment))
-        {
+        // With a backend named too, the platform looked the environment up and
+        // this client is pinned to the id it answered. The name is not compared
+        // again: the platform knows names the label does not carry, such as a
+        // pull request's.
+        if self.config.targeted && selector.matches_kind_of(environment) {
             return Ok(());
         }
-        Err(Error::new(
-            ErrorCode::EnvironmentMismatch,
-            "the request is for an environment this backend is not set to serve",
-        ))
+        if !selector.matches(environment) {
+            return mismatch("the request is for an environment this backend is not set to serve");
+        }
+        if selector.is_ambiguous(known) {
+            return mismatch(
+                "the environment this backend is set to serve names more than one preview; use its id",
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn warn(&self, message: &str) {
         crate::usage::safe_warn(&self.warn, message);
-    }
-
-    pub(crate) fn key_cache(&self, config: &Config) -> &KeyCache {
-        self.keys.get_or_init(|| {
-            KeyCache::new(
-                self.api.clone(),
-                config.jwks_url.clone(),
-                Arc::clone(&self.clock),
-            )
-        })
     }
 
     /// Runs work that must finish even if whoever started it goes away.
@@ -123,25 +127,42 @@ impl Shared {
         });
     }
 
+    /// Posts what this process found out about itself. `Err` says why the
+    /// platform did not take it.
+    pub(crate) async fn post_runtime(
+        &self,
+        path: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(), String> {
+        let request = Api::request(
+            http::Method::POST,
+            &format!("{}{path}", self.api_url),
+            Some(&self.secret_key),
+            Some(Bytes::from(payload.to_string())),
+        )?;
+        let response = self.api.exchange(request, RUNTIME_DEADLINE).await?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        Err(format!(
+            "the platform returned HTTP {}",
+            response.status().as_u16()
+        ))
+    }
+
     pub(crate) async fn report_health(&self, status: &str) {
         let mut payload = serde_json::json!({ "status": status });
         if let Some(id) = &self.instance_id {
             payload["instanceId"] = id.as_str().into();
         }
-        let request = Api::request(
-            http::Method::POST,
-            &format!("{}{}", self.api_url, wire::HEALTH_PATH),
-            Some(&self.secret_key),
-            Some(Bytes::from(payload.to_string())),
-        );
-        if let Ok(request) = request {
-            let _ = self.api.exchange(request, HEALTH_DEADLINE).await;
-        }
+        let _ = self.post_runtime(wire::HEALTH_PATH, &payload).await;
     }
 
-    /// Sends usage reported after the response started.
+    /// Sends usage reported after the response started, to the address the
+    /// gateway signed into the request.
     pub(crate) async fn deliver_post_stream(
         &self,
+        report_url: &str,
         request_id: &str,
         subscription_id: Option<&str>,
         measurements: Vec<Measurement>,
@@ -183,14 +204,7 @@ impl Shared {
         let body = serde_json::to_vec(&event)
             .map(Bytes::from)
             .map_err(|error| ReportError::not_recorded(error.to_string()))?;
-        let endpoint = if metering.endpoint.starts_with("http://")
-            || metering.endpoint.starts_with("https://")
-        {
-            metering.endpoint.clone()
-        } else {
-            format!("{}{}", self.api_url, metering.endpoint)
-        };
-        self.deliver_usage(&endpoint, &metering.credential, body, |_| Some(()))
+        self.deliver_usage(report_url, &metering.credential, body, |_| Some(()))
             .await
     }
 

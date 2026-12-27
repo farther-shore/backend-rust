@@ -9,19 +9,39 @@ use http::Method;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
+use crate::base_path;
 use crate::context::Context;
 use crate::error::Error;
 use crate::http_client::{Api, Clock, HttpClient};
+use crate::names;
 use crate::nonce::{MemoryNonceStore, NonceStore, RefreshLimiter};
-use crate::platform::{ConfigCache, EnvironmentSelector};
-use crate::request::{Extracted, Headers, IncomingRequest};
+use crate::platform::{is_exact_name, ConfigCache, EnvironmentSelector};
+use crate::request::{Extracted, Headers, IncomingBody, IncomingRequest};
 use crate::shared::{Shared, Warn};
-use crate::usage::{Deliver, Reporter};
+use crate::signing::{self, Checker, PlatformRoot, PINNED_PLATFORM_ROOTS};
+use crate::usage::{default_warn, Deliver, Reporter};
 use crate::verify;
 use crate::vocabulary::{ErrorCode, ReplayMode, SECRET_KEY_ENV};
-use crate::webhook_receiver::{self, SecretCache};
-use crate::webhooks::{DeliveryHeaders, WebhookResponse, Webhooks};
+use crate::webhook_receiver;
+use crate::webhook_signature::DeliveryHeaders;
+use crate::webhooks::{WebhookResponse, Webhooks};
 use crate::wire;
+
+/// Proof that the gateway signed a request's headers, from
+/// [`Client::check_signature`]. Pass it to
+/// [`Client::verify_checked`] with the same
+/// request and its body.
+pub struct SignatureProof {
+    /// The client that proved it.
+    pub(crate) client: Arc<Shared>,
+    pub(crate) signed: Vec<Option<String>>,
+}
+
+impl fmt::Debug for SignatureProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SignatureProof")
+    }
+}
 
 const DEFAULT_API_URL: &str = "https://core.farthershore.com";
 const STREAM_WARNING: &str = "this route does not declare post-stream billing, so usage reported after the response starts is not recorded; add postStream: true to the route's metering";
@@ -43,7 +63,6 @@ const STREAM_WARNING: &str = "this route does not declare post-stream billing, s
 #[derive(Clone)]
 pub struct Client {
     pub(crate) shared: Arc<Shared>,
-    webhook_secrets: Arc<SecretCache>,
 }
 
 impl Client {
@@ -105,25 +124,26 @@ impl Client {
     /// tells the platform this process is stopping. Call it after the HTTP server has shut down, and
     /// bound it with a timeout if the process must exit by a deadline.
     pub async fn shutdown(&self) {
-        loop {
-            let idle = self.shared.idle.notified();
-            tokio::pin!(idle);
-            idle.as_mut().enable();
-            if self.shared.pending.load(Ordering::SeqCst) == 0 {
-                break;
-            }
-            idle.await;
-        }
+        self.idle().await;
         self.shared.report_health(wire::HEALTH_STOPPING).await;
     }
 
     /// Refuses, from its headers alone, a request that cannot verify: no
-    /// signature, a required header missing, or a timestamp outside the
-    /// window. It makes no call and reads no body. A framework integration
+    /// signature, or a required header missing or malformed. It makes no call and reads no body. A framework integration
     /// runs it before buffering the request body; [`Client::verify_request`]
     /// runs it too.
     pub fn preflight(&self, headers: &dyn Headers) -> Result<(), Error> {
-        verify::preflight(&self.shared, headers)
+        verify::preflight(headers)
+    }
+
+    /// The path your customer called, for a path your app received: the same
+    /// path without the prefix [`ClientBuilder::base_path`] names. An
+    /// integration compares it with [`WEBHOOK_PATH`](crate::WEBHOOK_PATH).
+    /// Pass [`verify_request`](Self::verify_request) the path as received; it
+    /// does this itself.
+    #[must_use]
+    pub fn public_path<'a>(&self, path: &'a str) -> &'a str {
+        base_path::without(self.shared.base_path.as_deref(), path)
     }
 
     /// Verifies that a request was signed by the gateway and has not been
@@ -137,11 +157,88 @@ impl Client {
         &self,
         request: IncomingRequest<'_>,
     ) -> impl Future<Output = Result<Context, Error>> + Send + 'static {
+        self.verify(None, request)
+    }
+
+    /// Proves, from the headers alone, that the gateway signed this request
+    /// for this client's key and business and that the signature has not
+    /// expired. It reads no body (`request.body` is not looked at), so an
+    /// integration runs it before buffering one: a sender with no valid
+    /// signature then costs nothing but its headers.
+    ///
+    /// It is the first half of verification. Pass the proof to
+    /// [`verify_checked`](Self::verify_checked) with the same request and its
+    /// body, which does not repeat the work done here.
+    pub fn check_signature(
+        &self,
+        request: IncomingRequest<'_>,
+    ) -> impl Future<Output = Result<SignatureProof, Error>> + Send + 'static {
+        let preflight = verify::preflight(request.headers);
+        let path = self.public_path(request.path);
+        let extracted = Extracted::read(IncomingRequest {
+            path,
+            body: IncomingBody::Exempt,
+            ..request
+        });
+        let shared = Arc::clone(&self.shared);
+        async move {
+            shared.runtime.get_or_init(Handle::current);
+            preflight?;
+            let config = shared.config.current().await?;
+            verify::prove(&shared, &config, &extracted)?;
+            Ok(SignatureProof {
+                signed: extracted.signed(),
+                client: shared,
+            })
+        }
+    }
+
+    /// [`verify_request`](Self::verify_request) for a request whose signature
+    /// [`check_signature`](Self::check_signature) already proved. A proof for
+    /// another request or from another client is ignored, and the request is
+    /// verified from scratch.
+    pub fn verify_checked(
+        &self,
+        proof: SignatureProof,
+        request: IncomingRequest<'_>,
+    ) -> impl Future<Output = Result<Context, Error>> + Send + 'static {
+        self.verify(Some(proof), request)
+    }
+
+    /// Waits for usage still being delivered and leaves the client open, so
+    /// it can be called after every request. Use it on a host that stops the
+    /// process once a response is sent. Returns `false` if deliveries were
+    /// still in flight after `timeout`; they carry on regardless.
+    pub async fn flush(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.idle()).await.is_ok()
+    }
+
+    async fn idle(&self) {
+        loop {
+            let idle = self.shared.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if self.shared.pending.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            idle.await;
+        }
+    }
+
+    fn verify(
+        &self,
+        proof: Option<SignatureProof>,
+        request: IncomingRequest<'_>,
+    ) -> impl Future<Output = Result<Context, Error>> + Send + 'static {
         // Traffic that cannot verify is refused before anything is loaded,
         // so it can never cause a call to the platform.
-        let preflight = verify::preflight(&self.shared, request.headers);
-        let extracted = Extracted::read(request);
+        let preflight = verify::preflight(request.headers);
+        let path = self.public_path(request.path);
+        let mut extracted = Extracted::read(IncomingRequest { path, ..request });
         let shared = Arc::clone(&self.shared);
+        let signed = extracted.signed();
+        extracted.proven = proof
+            .is_some_and(|proof| Arc::ptr_eq(&proof.client, &shared) && proof.signed == signed);
         async move {
             shared.runtime.get_or_init(Handle::current);
             preflight?;
@@ -152,6 +249,7 @@ impl Client {
             let verified = verify::verify(&shared, &config, extracted).await?;
 
             let request_id = verified.request_id.clone();
+            let report_url = verified.report_url.clone();
             let subscription_id = verified
                 .signed_context
                 .as_ref()
@@ -160,10 +258,12 @@ impl Client {
             let deliver: Deliver = Box::new(move |measurements, units| {
                 let shared = Arc::clone(&delivering);
                 let request_id = request_id.clone();
+                let report_url = report_url.clone();
                 let subscription_id = subscription_id.clone();
                 Box::pin(async move {
                     shared
                         .deliver_post_stream(
+                            &report_url,
                             &request_id,
                             subscription_id.as_deref(),
                             measurements,
@@ -206,7 +306,6 @@ impl Client {
             None
         };
         let shared = Arc::clone(&self.shared);
-        let secrets = Arc::clone(&self.webhook_secrets);
         async move {
             let Some(delivery) = delivery else {
                 return WebhookResponse::method_not_allowed();
@@ -216,8 +315,7 @@ impl Client {
             let (done, outcome) = tokio::sync::oneshot::channel();
             let receiving = Arc::clone(&shared);
             shared.spawn(Box::pin(async move {
-                let response =
-                    webhook_receiver::receive(&receiving, &secrets, delivery, body).await;
+                let response = webhook_receiver::receive(&receiving, delivery, body).await;
                 let _ = done.send(response);
             }));
             outcome
@@ -272,7 +370,10 @@ pub struct ClientBuilder {
     nonces: Option<Arc<dyn NonceStore>>,
     warn: Option<Warn>,
     webhooks: Option<Webhooks>,
-    environments: Option<Vec<EnvironmentSelector>>,
+    backend: Option<String>,
+    environment: Option<EnvironmentSelector>,
+    base_path: Option<String>,
+    roots: Option<Vec<PlatformRoot>>,
     pub(crate) clock: Option<Clock>,
     pub(crate) retry_delays: Option<Vec<Duration>>,
 }
@@ -309,7 +410,8 @@ impl ClientBuilder {
     }
 
     /// Sets where the client writes warnings, such as a signed request for a
-    /// route this backend does not serve. The default logs them at `warn`
+    /// route this backend does not serve or a webhook handler that failed. The
+    /// default logs them at `warn`
     /// through the [`log`](https://docs.rs/log) facade, target `farthershore`.
     ///
     /// The function must not block: it runs on the task that delivers usage,
@@ -332,29 +434,66 @@ impl ClientBuilder {
         self
     }
 
-    /// Limits this client to some of the environments its secret key serves.
-    /// A request or webhook for an environment no selector matches is
-    /// refused with `environment_mismatch`.
+    /// Binds this client to one backend, by the name it has in your
+    /// business. Set [`environment`](Self::environment) beside it: together
+    /// they say exactly which deployment this process is, and a request or a
+    /// configuration for any other is refused.
     ///
     /// ```
     /// use farthershore_backend::{Client, EnvironmentSelector};
     ///
-    /// let only_production = Client::builder().environments([EnvironmentSelector::Production]);
-    /// let one_preview =
-    ///     Client::builder().environments([EnvironmentSelector::Preview("pr-42".into())]);
-    /// # let _ = (only_production, one_preview);
+    /// let production = Client::builder()
+    ///     .backend("api")
+    ///     .environment(EnvironmentSelector::production());
+    /// let preview = Client::builder()
+    ///     .backend("api")
+    ///     .environment(EnvironmentSelector::preview("pr-42"));
+    /// # let _ = (production, preview);
     /// ```
     ///
-    /// Not calling this serves every environment the key serves. It can only
-    /// narrow: an environment the key does not serve stays refused. A preview
-    /// name that matches no current environment is allowed and never
-    /// matches. An empty list, or a preview with an empty name, makes
+    /// The first configuration loaded fixes the business, backend,
+    /// environment and the environment's version for as long as the client
+    /// lives.
+    pub fn backend(mut self, backend: impl Into<String>) -> Self {
+        self.backend = Some(backend.into());
+        self
+    }
+
+    /// Limits this client to one environment. A request or webhook for any
+    /// other is refused with `environment_mismatch`.
+    ///
+    /// On its own, without [`backend`](Self::backend), it only narrows what
+    /// the secret key already serves: an environment the key does not serve
+    /// stays refused, a preview that does not exist matches nothing, and so
+    /// does a name that fits more than one preview.
+    /// Without it, the client serves every environment the key serves.
+    pub fn environment(mut self, environment: EnvironmentSelector) -> Self {
+        self.environment = Some(environment);
+        self
+    }
+
+    /// Sets the path of this backend's origin, when it has one and your host
+    /// passes it on: `/api` for a backend bound at `https://example.com/api`.
+    ///
+    /// The gateway signs the path your customer called, `/v1/widgets`. The
+    /// client removes the prefix from the path your app receives,
+    /// `/api/v1/widgets`, before it checks the signature, recognises a webhook
+    /// or compares routes. Your router still sees the path as it was received.
+    /// Leave the option out when your host already removes the prefix.
+    ///
+    /// Write it as it appears in the URL, percent-encoded: `/caf%C3%A9`, not
+    /// `/café`. A character outside printable ASCII makes
     /// [`build`](Self::build) fail.
-    pub fn environments(
-        mut self,
-        selectors: impl IntoIterator<Item = EnvironmentSelector>,
-    ) -> Self {
-        self.environments = Some(selectors.into_iter().collect());
+    pub fn base_path(mut self, path: impl Into<String>) -> Self {
+        self.base_path = Some(path.into());
+        self
+    }
+
+    /// Replaces the platform roots this client trusts, for tests only. The
+    /// default is [`PINNED_PLATFORM_ROOTS`]. The
+    /// [`testing`](crate::testing) platform sets its own.
+    pub fn trusted_roots(mut self, roots: impl IntoIterator<Item = PlatformRoot>) -> Self {
+        self.roots = Some(roots.into_iter().collect());
         self
     }
 
@@ -393,23 +532,15 @@ impl ClientBuilder {
         };
         let api = Api { http };
         let clock: Clock = self.clock.unwrap_or_else(|| Arc::new(SystemTime::now));
-        let webhooks = self.webhooks.unwrap_or_default();
-        webhooks.validate()?;
-        if self
-            .environments
-            .as_ref()
-            .is_some_and(|selectors| {
-                selectors.is_empty()
-                    || selectors
-                        .iter()
-                        .any(|selector| matches!(selector, EnvironmentSelector::Preview(name) if name.is_empty()))
-            })
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidConfiguration,
-                "environments must hold at least one selector, and a preview must be named by its slug or id",
-            ));
-        }
+        let warn = self.warn.unwrap_or_else(default_warn);
+        let mut webhooks = self.webhooks.unwrap_or_default();
+        webhooks.warn = Arc::clone(&warn);
+        let roots = self.roots.as_deref().unwrap_or(PINNED_PLATFORM_ROOTS);
+        let signatures = Checker::new(roots, signing::key_id(&secret_key))?;
+        self.base_path
+            .as_deref()
+            .map_or(Ok(()), base_path::validate)?;
+        let target = target(self.backend.as_deref(), self.environment.as_ref())?;
 
         let mut request = serde_json::json!({
             "sdkVersion": crate::VERSION,
@@ -418,31 +549,35 @@ impl ClientBuilder {
         if let Some(id) = &self.instance_id {
             request["instanceId"] = id.as_str().into();
         }
-        let config = ConfigCache::new(
+        let targeted = target.is_some();
+        if let Some(target) = target {
+            request["target"] = target;
+        }
+        let config = Arc::new(ConfigCache::new(
             api.clone(),
             secret_key.clone(),
             &api_url,
             Bytes::from(request.to_string()),
+            targeted,
             Arc::clone(&clock),
-        );
+        ));
         Ok(Client {
             shared: Arc::new(Shared {
                 secret_key,
                 api_url,
                 instance_id: self.instance_id,
-                environments: self.environments,
+                environment: self.environment,
+                base_path: self.base_path,
+                signatures,
                 api,
                 shared_nonces: self.nonces.is_some(),
                 nonces: self.nonces.unwrap_or_else(|| {
                     Arc::new(MemoryNonceStore::with(1_000_000, Arc::clone(&clock)))
                 }),
-                warn: self.warn.unwrap_or_else(|| {
-                    Arc::new(|message| log::warn!(target: "farthershore", "{message}"))
-                }),
+                warn,
                 limiter: RefreshLimiter::new(Arc::clone(&clock)),
                 clock,
                 config,
-                keys: OnceLock::new(),
                 retry_delays: self
                     .retry_delays
                     .unwrap_or_else(|| [100, 250, 500].map(Duration::from_millis).to_vec()),
@@ -454,9 +589,33 @@ impl ClientBuilder {
                     .unwrap_or_default(),
                 webhooks,
             }),
-            webhook_secrets: Arc::default(),
         })
     }
+}
+
+/// The deployment to ask the platform for, when the client names one
+/// exactly. An environment alone only narrows, so it is not asked for.
+fn target(
+    backend: Option<&str>,
+    environment: Option<&EnvironmentSelector>,
+) -> Result<Option<serde_json::Value>, Error> {
+    let invalid = |message: String| Error::new(ErrorCode::InvalidConfiguration, message);
+    environment.map_or(Ok(()), EnvironmentSelector::validate)?;
+    let Some(backend) = backend else {
+        return Ok(None);
+    };
+    if !is_exact_name(backend, &[names::WILDCARD, names::SCOPE_ALL]) {
+        return Err(invalid(format!("{backend:?} does not name one backend")));
+    }
+    let Some(environment) = environment else {
+        return Err(invalid(
+            "ClientBuilder::backend needs ClientBuilder::environment beside it".to_owned(),
+        ));
+    };
+    Ok(Some(serde_json::json!({
+        "backend": backend,
+        "environment": environment.name(),
+    })))
 }
 
 #[cfg(feature = "reqwest")]

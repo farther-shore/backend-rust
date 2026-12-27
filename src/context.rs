@@ -21,6 +21,8 @@ pub struct Context(Arc<Inner>);
 
 pub(crate) struct Verified {
     pub environment: Environment,
+    pub environment_epoch: i64,
+    pub report_url: String,
     pub request_id: String,
     pub business_id: String,
     pub backend_id: String,
@@ -61,6 +63,20 @@ impl Context {
     /// The environment the request was made in.
     pub fn environment(&self) -> &Environment {
         &self.0.verified.environment
+    }
+
+    /// The version of the environment the request was signed for. It changes
+    /// when an environment is deleted and created again under the same name.
+    pub fn environment_epoch(&self) -> i64 {
+        self.0.verified.environment_epoch
+    }
+
+    /// Where usage for this customer is reported after the response, signed
+    /// by the gateway. Save it with work that outlives the request and pass
+    /// it to
+    /// [`Client::report_background_usage`](crate::Client::report_background_usage).
+    pub fn report_url(&self) -> &str {
+        &self.0.verified.report_url
     }
 
     /// The id of this request across the platform.
@@ -342,6 +358,19 @@ impl Context {
             None
         }));
         self.0.reporter.warn_events();
+    }
+
+    /// Drops the usage of a request whose handler failed before it answered:
+    /// what was stamped for the response and what the stream meter holds.
+    /// Does nothing once the response's headers were handed over.
+    pub(crate) fn discard_unsent(&self) {
+        if !self.0.reporter.headers_open() {
+            return;
+        }
+        if let Some(meter) = lock(&self.0.meter).clone() {
+            meter.discard();
+        }
+        self.0.reporter.discard_unsent();
     }
 
     /// Marks the response headers as never sent. See

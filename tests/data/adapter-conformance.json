@@ -103,6 +103,25 @@
       }
     },
     {
+      "id": "other-key",
+      "why": "A request the platform signed for a different secret key is refused, and the answer says why, so a stale key is easy to spot.",
+      "request": {
+        "method": "POST",
+        "path": "/v1/echo",
+        "contentType": "application/json",
+        "body": "{\"q\":1}",
+        "signing": "valid-other-key"
+      },
+      "expect": {
+        "status": 401,
+        "json": {
+          "error": "unknown_key_id",
+          "reason": "key_not_authorized"
+        },
+        "handlerRuns": false
+      }
+    },
+    {
       "id": "no-caller",
       "why": "A verified request with no caller identity is refused where the route needs one.",
       "request": {
@@ -199,6 +218,24 @@
         "status": 413,
         "json": {
           "error": "body_too_large"
+        },
+        "handlerRuns": false
+      }
+    },
+    {
+      "id": "bad-signature-large-body",
+      "why": "The signature is proven from the headers before any body is read, so a sender without a valid signature cannot make the adapter buffer a body and is told nothing about the body ceiling.",
+      "request": {
+        "method": "POST",
+        "path": "/v1/echo",
+        "contentType": "application/json",
+        "bodyBytes": 10485761,
+        "signing": "bad-signature"
+      },
+      "expect": {
+        "status": 401,
+        "json": {
+          "error": "bad_signature"
         },
         "handlerRuns": false
       }

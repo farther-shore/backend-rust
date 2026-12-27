@@ -1,15 +1,16 @@
-//! What the SDK loads from the Farther Shore API: its configuration and the
-//! gateway's public keys. Request verification makes no network call once
-//! these are cached.
+//! What the SDK loads from the Farther Shore API: its configuration. Request
+//! verification makes no network call once it is cached.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use arc_swap::ArcSwapOption;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use serde::Deserialize;
+use tokio::time::Instant;
 
 use http::StatusCode;
 
@@ -17,18 +18,22 @@ use crate::error::Error;
 use crate::http_client::{age, Api, Clock, PlatformError};
 use crate::names;
 use crate::vocabulary::{EnvironmentKind, ErrorCode, SECRET_KEY_ENV};
+use crate::wire;
 use crate::wire::lock;
-use crate::wire::{self, Jwk};
 
+/// How long one load may take, and how long a request that needs its answer
+/// waits.
 const BOOTSTRAP_DEADLINE: Duration = Duration::from_secs(10);
+/// How long a request waits for a refresh while the cached configuration can
+/// still serve it.
+const BOOTSTRAP_REFRESH_WAIT: Duration = Duration::from_secs(2);
+/// How long the cached configuration is served without another attempt after a
+/// due refresh failed.
+const BOOTSTRAP_RETRY_PAUSE: Duration = Duration::from_secs(30);
 const BOOTSTRAP_MIN_REFRESH: Duration = Duration::from_secs(30);
+/// How long past its due refresh a configuration may be used while refreshing
+/// keeps failing.
 const BOOTSTRAP_MAX_STALE: Duration = Duration::from_secs(300);
-
-const JWKS_DEADLINE: Duration = Duration::from_secs(5);
-const JWKS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
-const JWKS_HARD_STALE: Duration = Duration::from_secs(15 * 60);
-const JWKS_MIN_FETCH_INTERVAL: Duration = Duration::from_secs(10);
-const JWKS_COLD_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The codes the platform itself may return when the SDK loads its
 /// configuration.
@@ -90,31 +95,91 @@ impl Environment {
     }
 }
 
-/// One kind of environment a [`Client`](crate::Client) can be limited to,
-/// with [`ClientBuilder::environments`](crate::ClientBuilder::environments).
+/// The one environment a [`Client`](crate::Client) serves, for
+/// [`ClientBuilder::environment`](crate::ClientBuilder::environment).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum EnvironmentSelector {
-    /// The production environment.
+pub struct EnvironmentSelector(Selected);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Selected {
     Production,
-    /// One preview, named by its slug or its id. It never matches
-    /// production, whatever the name.
     Preview(String),
-    /// Every preview, and not production.
-    AllPreviews,
 }
 
 impl EnvironmentSelector {
-    /// Whether `environment` is one this selector names.
+    /// The production environment.
+    #[must_use]
+    pub const fn production() -> Self {
+        Self(Selected::Production)
+    }
+
+    /// One preview, by its name, slug or id. It never matches
+    /// production.
+    ///
+    /// An empty name, a name with space around it, or one that means more
+    /// than one environment (`all`, `*`, `non-production`) or production
+    /// makes [`ClientBuilder::build`](crate::ClientBuilder::build) fail. A
+    /// name that fits several previews, one's name and another's slug, selects
+    /// none of them: use the id.
+    #[must_use]
+    pub fn preview(name: impl Into<String>) -> Self {
+        Self(Selected::Preview(name.into()))
+    }
+
+    /// Whether `environment` is the one this selector names.
     #[must_use]
     pub fn matches(&self, environment: &Environment) -> bool {
-        match (self, &environment.id) {
-            (Self::Production, None) => true,
-            (Self::AllPreviews, Some(_)) => true,
-            (Self::Preview(name), Some(id)) => name == id || *name == environment.slug,
+        match (&self.0, &environment.id) {
+            (Selected::Production, None) => true,
+            (Selected::Preview(name), Some(id)) => {
+                [id, &environment.slug, &environment.name].contains(&name)
+            }
             _ => false,
         }
     }
+
+    /// Whether this selects more than one of `environments`, and so none.
+    pub(crate) fn is_ambiguous(&self, environments: &[Environment]) -> bool {
+        environments
+            .iter()
+            .filter(|environment| self.matches(environment))
+            .nth(1)
+            .is_some()
+    }
+
+    /// Whether both are production, or both are previews.
+    pub(crate) fn matches_kind_of(&self, environment: &Environment) -> bool {
+        (self.0 == Selected::Production) == environment.is_production()
+    }
+
+    /// The name the platform knows this environment by.
+    pub(crate) fn name(&self) -> &str {
+        match &self.0 {
+            Selected::Production => EnvironmentKind::Production.as_str(),
+            Selected::Preview(name) => name,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        let Selected::Preview(name) = &self.0 else {
+            return Ok(());
+        };
+        if is_exact_name(name, &names::RESERVED_PREVIEW_NAMES) {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::InvalidConfiguration,
+            format!("{name:?} does not name one preview: use its name, slug or id"),
+        ))
+    }
+}
+
+/// Whether a name can stand for exactly one thing: not empty, no space
+/// around it, and none of the names that mean several.
+pub(crate) fn is_exact_name(name: &str, reserved: &[&str]) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && !reserved.iter().any(|word| name.eq_ignore_ascii_case(word))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -181,7 +246,6 @@ impl Accepts {
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct Metering {
     pub enabled: bool,
-    pub endpoint: String,
     pub credential: String,
     pub allowed_meters: Vec<String>,
     pub per_event_max: f64,
@@ -199,23 +263,68 @@ struct Identified {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct EnvironmentScope {
+    // Missing and `null` differ: `null` is production.
+    #[serde(deserialize_with = "present")]
+    id: Option<Option<String>>,
+    epoch: Option<i64>,
     scope: Option<String>,
     accepts: Option<Accepts>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-struct Verification {
-    jwks_url: String,
-    clock_skew_seconds: i64,
-    replay_window_seconds: i64,
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize, Default)]
+/// The routes the business declares, as one hash and the version it was
+/// taken at.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct Lock {
-    surface_hash: String,
+pub(crate) struct Lock {
+    pub surface_hash: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     lock_version: Option<i64>,
+}
+
+impl Lock {
+    pub(crate) fn version(&self) -> i64 {
+        self.lock_version.unwrap_or_default()
+    }
+}
+
+/// One declared route.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Route {
+    pub id: String,
+    pub method: String,
+    pub path: String,
+    /// Declared but not yet confirmed as served.
+    pub pending: bool,
+}
+
+/// Which deployment a configuration is for. The first one loaded fixes it
+/// for the life of the client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Identity {
+    pub business_id: String,
+    pub backend_id: String,
+    /// The one environment served (`Some(None)` is production), or `None`
+    /// for a secret key that serves several.
+    pub environment: Option<Option<String>>,
+    /// The environment's version, when the platform names one.
+    pub epoch: Option<i64>,
+}
+
+impl Identity {
+    /// Whether a later configuration is still for this deployment.
+    fn admits(&self, later: &Self) -> bool {
+        self.business_id == later.business_id
+            && self.backend_id == later.backend_id
+            && (self.environment.is_none() || self.environment == later.environment)
+            && (self.epoch.is_none() || self.epoch == later.epoch)
+    }
 }
 
 #[derive(Deserialize)]
@@ -227,15 +336,11 @@ struct BootstrapWire {
     #[serde(default)]
     backend: Identified,
     #[serde(default)]
-    backend_ids: Vec<String>,
-    #[serde(default)]
     environment: EnvironmentScope,
-    #[serde(default)]
-    verification: Verification,
     #[serde(default)]
     metering: Metering,
     #[serde(default)]
-    routes: Vec<Identified>,
+    routes: Vec<Route>,
     lock: Option<Lock>,
     #[serde(default)]
     policy_version: String,
@@ -247,34 +352,32 @@ struct BootstrapWire {
 #[derive(Debug)]
 pub(crate) struct Config {
     pub environments: Vec<Environment>,
-    pub business_id: String,
-    pub backend_ids: HashSet<String>,
+    pub identity: Identity,
     pub scope: Option<String>,
     pub accepts: Accepts,
-    pub jwks_url: String,
-    pub clock_skew: i64,
-    pub replay_window: i64,
     pub metering: Metering,
+    pub routes: Vec<Route>,
     pub route_ids: HashSet<String>,
+    pub lock: Lock,
     pub policy_version: String,
     refresh_after: Duration,
 }
 
 impl Config {
-    fn parse(body: &[u8]) -> Result<Self, String> {
+    /// `targeted` is whether the client asked for one backend and one
+    /// environment, so the answer is for exactly those.
+    fn parse(body: &[u8], targeted: bool) -> Result<Self, String> {
         let wire: BootstrapWire = serde_json::from_slice(body)
             .map_err(|error| format!("bootstrap response is not valid: {error}"))?;
-        if wire.backend_ids.is_empty()
-            || wire.backend_ids.iter().any(String::is_empty)
-            || !wire.backend_ids.contains(&wire.backend.id)
-        {
-            return Err("bootstrap response must include backendIds containing backend.id".into());
+        if wire.business.id.is_empty() || wire.backend.id.is_empty() {
+            return Err("bootstrap response must include business.id and backend.id".into());
         }
-        if !wire.lock.is_some_and(|lock| {
-            !lock.surface_hash.is_empty() && lock.lock_version.is_some_and(|v| v >= 0)
-        }) {
-            return Err("bootstrap response must include the route-surface lock".into());
-        }
+        let lock = wire
+            .lock
+            .filter(|lock| {
+                !lock.surface_hash.is_empty() && lock.lock_version.is_some_and(|v| v >= 0)
+            })
+            .ok_or("bootstrap response must include the route-surface lock")?;
         let invalid = || "bootstrap response must include valid environments".to_owned();
         let environments = wire.environments.ok_or_else(invalid)?;
         let mut seen = HashSet::new();
@@ -296,31 +399,36 @@ impl Config {
             all_non_production: wire.environment.scope.as_deref() == Some(names::SCOPE_ALL),
             non_production: Vec::new(),
         });
-        let positive_or = |value: i64, fallback: i64| if value > 0 { value } else { fallback };
+        let scope = wire.environment.scope;
+        // A key can serve one environment because the client asked for it or
+        // because of the key's own scope. Any other key serves several.
+        let exact = targeted
+            || wire.environment.epoch.is_some()
+            || scope
+                .as_deref()
+                .is_some_and(|scope| scope.starts_with(names::SCOPE_ENVIRONMENT_PREFIX));
+        let environment = if exact {
+            wire.environment.id
+        } else {
+            (scope.as_deref() == Some(names::SCOPE_PRODUCTION)).then_some(None)
+        };
         let refresh_after = Duration::try_from_secs_f64(wire.refresh_after_seconds)
             .unwrap_or(Duration::ZERO)
             .max(BOOTSTRAP_MIN_REFRESH);
         Ok(Self {
             environments,
-            business_id: wire.business.id,
-            backend_ids: wire.backend_ids.into_iter().collect(),
-            scope: wire.environment.scope,
+            identity: Identity {
+                business_id: wire.business.id,
+                backend_id: wire.backend.id,
+                environment,
+                epoch: wire.environment.epoch,
+            },
+            scope,
             accepts,
-            jwks_url: wire.verification.jwks_url,
-            // The platform may shorten these, never lengthen them: replay
-            // stores remember ids for a time derived from the defaults.
-            clock_skew: positive_or(
-                wire.verification.clock_skew_seconds,
-                wire::CLOCK_SKEW_SECONDS,
-            )
-            .min(wire::CLOCK_SKEW_SECONDS),
-            replay_window: positive_or(
-                wire.verification.replay_window_seconds,
-                wire::REPLAY_WINDOW_SECONDS,
-            )
-            .min(wire::REPLAY_WINDOW_SECONDS),
             metering: wire.metering,
-            route_ids: wire.routes.into_iter().map(|route| route.id).collect(),
+            route_ids: wire.routes.iter().map(|route| route.id.clone()).collect(),
+            routes: wire.routes,
+            lock,
             policy_version: wire.policy_version,
             refresh_after,
         })
@@ -348,8 +456,17 @@ impl<T: Clone> Flight<T> {
         }
     }
 
-    async fn run<F: std::future::Future<Output = T>>(&self, call: impl FnOnce() -> F) -> T {
-        let before = lock(&self.last).0;
+    /// How many calls have finished. A caller reads it before it decides that
+    /// it needs one, so a call finishing in between is shared, not repeated.
+    fn finished(&self) -> u64 {
+        lock(&self.last).0
+    }
+
+    async fn run<F: std::future::Future<Output = T>>(
+        &self,
+        before: u64,
+        call: impl FnOnce() -> F,
+    ) -> T {
         let _gate = self.gate.lock().await;
         {
             let last = lock(&self.last);
@@ -372,16 +489,48 @@ struct CachedConfig {
     fetched_at: SystemTime,
 }
 
+/// Why a load brought no configuration.
+#[derive(Clone)]
+enum LoadError {
+    /// The platform gave no usable answer, so the cached configuration still
+    /// stands.
+    Failed(Error),
+    /// The same, because its time ran out. A caller that joined it late may
+    /// have time left.
+    TimedOut(Error),
+    /// The platform decided against this client. Nothing cached overrides it.
+    Refused(Error),
+}
+
+type Load = Result<Arc<Config>, LoadError>;
+
+fn unavailable(message: impl Into<String>) -> LoadError {
+    LoadError::Failed(Error::new(ErrorCode::JwksUnavailable, message))
+}
+
+/// The task that loads panicked, or its runtime stopped.
+fn unfinished() -> LoadError {
+    unavailable("the configuration refresh did not finish")
+}
+
 pub(crate) struct ConfigCache {
     api: Api,
     secret_key: String,
     endpoint: String,
     request: Bytes,
+    pub(crate) targeted: bool,
+    identity: OnceLock<Identity>,
     clock: Clock,
     // Read on every request, written only by a refresh: a snapshot swap, so
     // requests on different cores never wait for each other.
     cached: ArcSwapOption<CachedConfig>,
-    flight: Flight<Result<Arc<Config>, Error>>,
+    /// When a due refresh last failed. It only saves waiting: without it the
+    /// next request would try again.
+    failed_at: ArcSwapOption<SystemTime>,
+    /// The platform rejected the key, or answered for another deployment,
+    /// since the last load that succeeded.
+    refused: AtomicBool,
+    flight: Flight<Load>,
 }
 
 impl ConfigCache {
@@ -390,6 +539,7 @@ impl ConfigCache {
         secret_key: String,
         api_url: &str,
         request: Bytes,
+        targeted: bool,
         clock: Clock,
     ) -> Self {
         Self {
@@ -397,8 +547,12 @@ impl ConfigCache {
             secret_key,
             endpoint: format!("{api_url}{}", wire::BOOTSTRAP_PATH),
             request,
+            targeted,
+            identity: OnceLock::new(),
             clock,
             cached: ArcSwapOption::empty(),
+            failed_at: ArcSwapOption::empty(),
+            refused: AtomicBool::new(false),
             flight: Flight::new(),
         }
     }
@@ -414,18 +568,128 @@ impl ConfigCache {
             .map(|cached| Arc::clone(&cached.config))
     }
 
-    pub(crate) async fn current(&self) -> Result<Arc<Config>, Error> {
-        if let Some(cached) = &*self.cached.load() {
-            if age(&self.clock, cached.fetched_at) < cached.config.refresh_after {
-                return Ok(Arc::clone(&cached.config));
-            }
+    /// The configuration to serve a request with, refreshed when it is due.
+    pub(crate) async fn current(self: &Arc<Self>) -> Result<Arc<Config>, Error> {
+        if let Some(config) = self.fresh() {
+            return Ok(config);
         }
-        self.refresh().await
+        let finished = self.flight.finished();
+        // Another caller's load may have finished since the first look.
+        if let Some(config) = self.fresh() {
+            return Ok(config);
+        }
+        self.briefly(finished).await
     }
 
-    /// Forces one fetch, shared by concurrent callers.
-    pub(crate) async fn refresh(&self) -> Result<Arc<Config>, Error> {
-        self.flight.run(|| self.fetch()).await
+    /// Asks for a newer configuration on behalf of a request the cached one
+    /// can serve too.
+    pub(crate) async fn refresh_briefly(self: &Arc<Self>) -> Result<Arc<Config>, Error> {
+        self.briefly(self.flight.finished()).await
+    }
+
+    /// Forces one load for a request the cached configuration cannot serve,
+    /// shared by concurrent callers.
+    pub(crate) async fn refresh(self: &Arc<Self>) -> Result<Arc<Config>, Error> {
+        self.settle(self.load_fully(self.flight.finished()).await)
+    }
+
+    /// Refreshes with a short wait while the cached configuration is usable. A
+    /// failure pauses further attempts.
+    ///
+    /// The wait is its own task, so that a caller which goes away first still
+    /// starts the pause. The load itself runs on after the wait, and a late
+    /// answer is used by later requests.
+    async fn briefly(self: &Arc<Self>, finished: u64) -> Result<Arc<Config>, Error> {
+        let Some(usable) = self.usable() else {
+            return self.settle(self.load_fully(finished).await);
+        };
+        let paused = self
+            .failed_at
+            .load()
+            .as_ref()
+            .is_some_and(|at| age(&self.clock, **at) < BOOTSTRAP_RETRY_PAUSE);
+        if paused {
+            return Ok(usable);
+        }
+        let cache = Arc::clone(self);
+        let waiting = tokio::spawn(async move {
+            let loaded = tokio::time::timeout(BOOTSTRAP_REFRESH_WAIT, cache.load(finished))
+                .await
+                .unwrap_or_else(|_| Err(unavailable("the platform is slow to answer")));
+            if matches!(loaded, Err(LoadError::Failed(_) | LoadError::TimedOut(_))) {
+                cache.failed_at.store(Some(Arc::new((cache.clock)())));
+            }
+            loaded
+        });
+        self.settle(waiting.await.unwrap_or_else(|_| Err(unfinished())))
+    }
+
+    /// One load, waited for in full. A caller that joined one begun earlier
+    /// spends what is left of its own time on another.
+    async fn load_fully(self: &Arc<Self>, finished: u64) -> Load {
+        let deadline = Instant::now() + BOOTSTRAP_DEADLINE;
+        let joined = self.load(finished).await;
+        if !matches!(joined, Err(LoadError::TimedOut(_))) || Instant::now() >= deadline {
+            return joined;
+        }
+        tokio::time::timeout_at(deadline, self.load(self.flight.finished()))
+            .await
+            .unwrap_or(joined)
+    }
+
+    /// One load, shared by concurrent callers.
+    ///
+    /// It runs in its own task: a caller that goes away must not abandon a
+    /// load others wait for, or callers less patient than the platform is slow
+    /// would never let one finish.
+    async fn load(self: &Arc<Self>, finished: u64) -> Load {
+        let cache = Arc::clone(self);
+        tokio::spawn(async move { cache.flight.run(finished, || cache.fetch()).await })
+            .await
+            .unwrap_or_else(|_| Err(unfinished()))
+    }
+
+    /// Falls back to the cached configuration after a failure, while it is
+    /// still safe to serve.
+    fn settle(&self, loaded: Load) -> Result<Arc<Config>, Error> {
+        match loaded {
+            Ok(config) => Ok(config),
+            Err(LoadError::Refused(error)) => Err(error),
+            Err(LoadError::Failed(error) | LoadError::TimedOut(error)) => match self.usable() {
+                Some(config) => Ok(config),
+                None if self.is_loaded() => Err(Error::new(
+                    ErrorCode::JwksUnavailable,
+                    format!(
+                        "bootstrap refresh failed with stale cached authorization metadata: {}",
+                        error.message()
+                    ),
+                )),
+                None => Err(error),
+            },
+        }
+    }
+
+    /// The cached configuration, until a refresh is due.
+    fn fresh(&self) -> Option<Arc<Config>> {
+        self.within(Duration::ZERO)
+    }
+
+    /// The cached configuration, until its grace after a due refresh ends.
+    fn usable(&self) -> Option<Arc<Config>> {
+        self.within(BOOTSTRAP_MAX_STALE)
+    }
+
+    /// The cached configuration, until `grace` after its refresh is due. Once
+    /// the platform has decided against this client there is none, and an
+    /// outage does not undo that.
+    fn within(&self, grace: Duration) -> Option<Arc<Config>> {
+        if self.refused.load(Ordering::Acquire) {
+            return None;
+        }
+        let cached = self.cached.load();
+        let cached = cached.as_ref()?;
+        (age(&self.clock, cached.fetched_at) < cached.config.refresh_after + grace)
+            .then(|| Arc::clone(&cached.config))
     }
 
     pub(crate) fn age_seconds(&self) -> Option<u64> {
@@ -435,25 +699,30 @@ impl ConfigCache {
             .map(|cached| age(&self.clock, cached.fetched_at).as_secs())
     }
 
-    /// The cached configuration while it is still safe to serve after a
-    /// failed refresh. `None` on a cold cache.
-    fn stale(&self, reason: &str) -> Option<Result<Arc<Config>, Error>> {
-        let cached = self.cached.load();
-        let cached = cached.as_ref()?;
-        Some(
-            if age(&self.clock, cached.fetched_at) < BOOTSTRAP_MAX_STALE {
-                Ok(Arc::clone(&cached.config))
-            } else {
-                Err(Error::new(
-                ErrorCode::JwksUnavailable,
-                format!("bootstrap refresh failed with stale cached authorization metadata: {reason}"),
-            ))
-            },
-        )
+    async fn fetch(&self) -> Load {
+        let loaded = tokio::time::timeout(BOOTSTRAP_DEADLINE, self.request_config())
+            .await
+            .unwrap_or_else(|_| {
+                Err(LoadError::TimedOut(Error::new(
+                    ErrorCode::JwksUnavailable,
+                    format!(
+                        "bootstrap request failed: no response within {}s",
+                        BOOTSTRAP_DEADLINE.as_secs()
+                    ),
+                )))
+            });
+        match &loaded {
+            Ok(_) => {
+                self.failed_at.store(None);
+                self.refused.store(false, Ordering::Release);
+            }
+            Err(LoadError::Refused(_)) => self.refused.store(true, Ordering::Release),
+            Err(LoadError::Failed(_) | LoadError::TimedOut(_)) => {}
+        }
+        loaded
     }
 
-    async fn fetch(&self) -> Result<Arc<Config>, Error> {
-        let unavailable = |message: String| Error::new(ErrorCode::JwksUnavailable, message);
+    async fn request_config(&self) -> Load {
         let request = Api::request(
             http::Method::POST,
             &self.endpoint,
@@ -461,14 +730,11 @@ impl ConfigCache {
             Some(self.request.clone()),
         )
         .map_err(|error| unavailable(format!("bootstrap request failed: {error}")))?;
-        let response = match self.api.exchange(request, BOOTSTRAP_DEADLINE).await {
-            Ok(response) => response,
-            Err(error) => {
-                return self.stale(&error).unwrap_or_else(|| {
-                    Err(unavailable(format!("bootstrap request failed: {error}")))
-                });
-            }
-        };
+        let response = self
+            .api
+            .send(request)
+            .await
+            .map_err(|error| unavailable(format!("bootstrap request failed: {error}")))?;
         let status = response.status();
         if !status.is_success() {
             let platform = PlatformError::parse(response.body()).error;
@@ -483,23 +749,30 @@ impl ConfigCache {
             };
             let code = status.as_u16();
             if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                return Err(Error::new(
+                return Err(LoadError::Refused(Error::new(
                     ErrorCode::InvalidToken,
                     format!(
                         "{SECRET_KEY_ENV} was rejected by the platform (HTTP {code}): {detail}"
                     ),
-                ));
+                )));
             }
-            return self
-                .stale(&format!("HTTP {code}: {detail}"))
-                .unwrap_or_else(|| {
-                    Err(Error::new(
-                        known.unwrap_or(ErrorCode::JwksUnavailable),
-                        format!("bootstrap returned HTTP {code}: {detail}"),
-                    ))
-                });
+            return Err(LoadError::Failed(Error::new(
+                known.unwrap_or(ErrorCode::JwksUnavailable),
+                format!("bootstrap returned HTTP {code}: {detail}"),
+            )));
         }
-        let config = Arc::new(Config::parse(response.body()).map_err(unavailable)?);
+        let mut config = Config::parse(response.body(), self.targeted).map_err(unavailable)?;
+        // Checked before the good configuration is replaced: a refresh may
+        // add routes, and never turns this process into another deployment.
+        let identity = self.identity.get_or_init(|| config.identity.clone());
+        if !identity.admits(&config.identity) {
+            return Err(LoadError::Refused(Error::new(
+                ErrorCode::EnvironmentMismatch,
+                "a configuration refresh tried to change which business, backend or environment this client serves; restart the process if that was intended",
+            )));
+        }
+        config.identity = identity.clone();
+        let config = Arc::new(config);
         self.cached.store(Some(Arc::new(CachedConfig {
             config: Arc::clone(&config),
             fetched_at: (self.clock)(),
@@ -508,188 +781,16 @@ impl ConfigCache {
     }
 }
 
-struct KeySet {
-    keys: HashMap<String, Arc<Jwk>>,
-    fetched_at: SystemTime,
-}
-
-/// The gateway's public keys. A warm cache is used for five minutes. After
-/// that it is refreshed; if the refresh fails, the cached keys keep working
-/// until they are fifteen minutes old, and then every request is refused
-/// rather than trusting keys that may have been revoked.
-///
-/// A key id is looked up before its signature can be checked, so traffic
-/// that names unknown key ids must not be able to make the SDK call the
-/// platform at will: fetches are at least ten seconds apart.
-pub(crate) struct KeyCache {
-    api: Api,
-    url: String,
-    clock: Clock,
-    // The warm path reads this snapshot and takes no lock.
-    keys: ArcSwapOption<KeySet>,
-    last_fetch: Mutex<Option<SystemTime>>,
-    flight: Flight<Result<(), Error>>,
-}
-
-impl KeyCache {
-    pub(crate) fn new(api: Api, url: String, clock: Clock) -> Self {
-        Self {
-            api,
-            url,
-            clock,
-            keys: ArcSwapOption::empty(),
-            last_fetch: Mutex::new(None),
-            flight: Flight::new(),
-        }
-    }
-
-    fn unknown(kid: &str) -> Error {
-        Error::new(
-            ErrorCode::UnknownKeyId,
-            format!("signing key '{kid}' is not present in the JWKS"),
-        )
-    }
-
-    fn hard_stale(&self, fetched_at: SystemTime, reason: &str) -> Error {
-        Error::new(
-            ErrorCode::JwksUnavailable,
-            format!(
-                "the gateway's key set is {}s old, past the {}s limit, and {reason}",
-                age(&self.clock, fetched_at).as_secs(),
-                JWKS_HARD_STALE.as_secs()
-            ),
-        )
-    }
-
-    /// The cached key for `kid`, unless the whole set is too old to trust.
-    fn cached(&self, kid: &str) -> Result<Option<Arc<Jwk>>, Error> {
-        let set = self.keys.load();
-        let Some(set) = set.as_ref() else {
-            return Err(Error::new(
-                ErrorCode::JwksUnavailable,
-                "the gateway's keys have not been loaded yet",
-            ));
-        };
-        if age(&self.clock, set.fetched_at) >= JWKS_HARD_STALE {
-            return Err(self.hard_stale(set.fetched_at, "cannot be refreshed yet"));
-        }
-        Ok(set.keys.get(kid).cloned())
-    }
-
-    /// The key for `kid` from a cache that is still fresh, with no lock and
-    /// no call to the platform.
-    pub(crate) fn fresh(&self, kid: &str) -> Option<Arc<Jwk>> {
-        let set = self.keys.load();
-        let set = set.as_ref()?;
-        (age(&self.clock, set.fetched_at) < JWKS_CACHE_TTL)
-            .then(|| set.keys.get(kid).cloned())
-            .flatten()
-    }
-
-    /// The key for `kid`, fetching the key set when it is due.
-    pub(crate) async fn find(&self, kid: &str) -> Result<Arc<Jwk>, Error> {
-        if let Some(key) = self.fresh(kid) {
-            return Ok(key);
-        }
-        // With no keys at all nothing can be verified, so a failed first
-        // fetch is retried sooner.
-        let interval = match self.keys.load().is_some() {
-            true => JWKS_MIN_FETCH_INTERVAL,
-            false => JWKS_COLD_RETRY_INTERVAL,
-        };
-        let fetched_recently =
-            lock(&self.last_fetch).is_some_and(|at| age(&self.clock, at) < interval);
-        if !fetched_recently {
-            self.flight.run(|| self.fetch()).await?;
-        }
-        self.cached(kid)?.ok_or_else(|| Self::unknown(kid))
-    }
-
-    async fn fetch(&self) -> Result<(), Error> {
-        let downloaded = self.download().await;
-        let downloaded = downloaded.map(|keys| {
-            self.keys.store(Some(Arc::new(KeySet {
-                keys,
-                fetched_at: (self.clock)(),
-            })));
-        });
-        // Recorded when the attempt ends, so a caller that goes away
-        // mid-fetch does not use up the interval, and after the keys are
-        // stored, so a caller that sees a recent fetch also sees its keys.
-        *lock(&self.last_fetch) = Some((self.clock)());
-        match downloaded {
-            Ok(()) => Ok(()),
-            Err(error) => match self.keys.load().as_ref().map(|set| set.fetched_at) {
-                None => Err(Error::new(
-                    ErrorCode::JwksUnavailable,
-                    format!("the gateway's keys are unavailable on a cold cache: {error}"),
-                )),
-                Some(at) if age(&self.clock, at) >= JWKS_HARD_STALE => {
-                    Err(self.hard_stale(at, &format!("the refresh failed: {error}")))
-                }
-                Some(_) => Ok(()),
-            },
-        }
-    }
-
-    async fn download(&self) -> Result<HashMap<String, Arc<Jwk>>, String> {
-        #[derive(Deserialize)]
-        struct Document {
-            #[serde(default)]
-            keys: Vec<Jwk>,
-        }
-        let request = Api::request(http::Method::GET, &self.url, None, None)?;
-        let response = self.api.exchange(request, JWKS_DEADLINE).await?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "key endpoint returned HTTP {}",
-                response.status().as_u16()
-            ));
-        }
-        let document: Document =
-            serde_json::from_slice(response.body()).map_err(|error| error.to_string())?;
-        Ok(document
-            .keys
-            .into_iter()
-            .filter(|key| !key.kid.is_empty())
-            .map(|key| (key.kid.clone(), Arc::new(key)))
-            .collect())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Weak;
-
     use super::*;
-    use crate::testing::Platform;
 
-    /// A request that sees a recent fetch makes no call of its own, so it must
-    /// find the keys that fetch brought back. The clock is read between the
-    /// two writes, which makes it the place to look.
     #[tokio::test]
-    async fn a_first_fetch_is_recent_only_once_its_keys_are_stored() {
-        let gap = Arc::new(AtomicBool::new(false));
-        let cache = Arc::new_cyclic(|cache: &Weak<KeyCache>| {
-            let (cache, gap) = (cache.clone(), Arc::clone(&gap));
-            KeyCache::new(
-                Api {
-                    http: Arc::new(Platform::new()),
-                },
-                "https://platform.test/.well-known/jwks.json".to_owned(),
-                Arc::new(move || {
-                    if let Some(cache) = cache.upgrade() {
-                        if lock(&cache.last_fetch).is_some() && cache.keys.load().is_none() {
-                            gap.store(true, Ordering::SeqCst);
-                        }
-                    }
-                    SystemTime::now()
-                }),
-            )
-        });
-        assert!(cache.fetch().await.is_ok());
-        assert!(cache.keys.load().is_some());
-        assert!(!gap.load(Ordering::SeqCst));
+    async fn a_call_that_finished_after_the_caller_looked_is_shared() {
+        let flight = Flight::new();
+        let looked = flight.finished();
+        assert_eq!(flight.run(looked, || async { 1 }).await, 1);
+        assert_eq!(flight.run(looked, || async { 2 }).await, 1);
+        assert_eq!(flight.run(flight.finished(), || async { 3 }).await, 3);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "farthershore-backend"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Farther Shore backend SDK: verify gateway-signed requests, read the caller, report usage."
@@ -64,6 +64,14 @@ name = "adapters"
 required-features = ["testing", "axum", "actix-web"]
 
 [[test]]
+name = "runtimes"
+required-features = ["reqwest"]
+
+[[test]]
+name = "grpc"
+required-features = ["testing", "tower"]
+
+[[test]]
 name = "conformance"
 required-features = ["testing", "axum", "actix-web"]
 
@@ -95,8 +103,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 actix-web = { version = "4.9", default-features = false, features = ["macros"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 futures-util = { version = "0.3", default-features = false }
+http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service", "http1", "server"] }
-reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["stream", "http2"] }
+tonic = { version = "0.14", default-features = false, features = ["router", "server"] }
+tonic-health = { version = "0.14", default-features = false }
 tower = { version = "0.5", features = ["util"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "test-util", "time"] }

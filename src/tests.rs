@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -18,10 +18,11 @@ use crate::webhooks::{
 use crate::*;
 
 const BOOTSTRAP: PlatformCall = PlatformCall::Configuration;
-const JWKS: PlatformCall = PlatformCall::Keys;
 const EVENTS: PlatformCall = PlatformCall::Usage;
-const SECRETS: PlatformCall = PlatformCall::WebhookSecrets;
 const HEALTH: PlatformCall = PlatformCall::Health;
+const DRIFT: PlatformCall = PlatformCall::Drift;
+/// Another well-formed secret key than the one the test platform issued.
+const OTHER_SECRET_KEY: &str = "fsrt_test_another";
 
 async fn check(
     fs: &Client,
@@ -76,7 +77,11 @@ struct TestClock(Arc<Mutex<SystemTime>>);
 
 impl TestClock {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(SystemTime::now())))
+        // A whole second, as signed times are, so a test can stand exactly on
+        // an edge of the signature window.
+        let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = UNIX_EPOCH + Duration::from_secs(since_epoch.as_secs());
+        Self(Arc::new(Mutex::new(now)))
     }
 
     fn clock(&self) -> Clock {
@@ -170,7 +175,7 @@ async fn verification_makes_no_network_call_once_warm() {
             .await
             .unwrap();
     }
-    assert_eq!(platform.calls(), [BOOTSTRAP, JWKS]);
+    assert_eq!(platform.calls(), [BOOTSTRAP]);
 }
 
 #[tokio::test]
@@ -250,22 +255,13 @@ async fn a_request_that_cannot_verify_never_reaches_the_platform() {
     let fs = platform.client();
 
     let mut junk = HeaderMap::new();
-    junk.insert("x-fs-signature", "x".parse().unwrap());
+    junk.insert(names::HEADER_SIGNATURE, "x".parse().unwrap());
     assert_eq!(
         fs.preflight(&junk).unwrap_err().code(),
         ErrorCode::MalformedSignature
     );
     let result = check(&fs, &junk, Method::POST, "/v1/widgets", b"{}").await;
     assert_eq!(refusal(result).0, ErrorCode::MalformedSignature);
-
-    let old = SystemTime::now() - Duration::from_secs(3600);
-    let expired = member(&platform, Method::GET, "/v1/widgets").at(old).sign();
-    assert_eq!(
-        fs.preflight(&expired).unwrap_err().code(),
-        ErrorCode::ExpiredSignature
-    );
-    let result = check(&fs, &expired, Method::GET, "/v1/widgets", b"").await;
-    assert_eq!(refusal(result).0, ErrorCode::ExpiredSignature);
 
     assert!(
         platform.calls().is_empty(),
@@ -294,7 +290,10 @@ async fn a_missing_or_malformed_platform_header_is_refused() {
     let platform = Platform::new();
     let fs = platform.client();
     for name in [
-        "x-fs-key-id",
+        "x-fs-certificate",
+        "x-fs-key-ids",
+        "x-fs-environment-epoch",
+        "x-fs-report-url",
         "x-fs-request-id",
         "x-fs-timestamp",
         "x-fs-business-id",
@@ -312,43 +311,53 @@ async fn a_missing_or_malformed_platform_header_is_refused() {
             "{name}"
         );
     }
+    let id = "a".repeat(64);
+    let seventeen: Vec<String> = (0..17).map(|n| format!("{n:064x}")).collect();
     for (name, value) in [
         ("x-fs-timestamp", "soon"),
-        ("x-fs-signature", "not base64!"),
+        ("x-fs-timestamp", "01800000000"),
+        ("x-fs-timestamp", "+1800000000"),
+        ("x-fs-timestamp", "1.8e9"),
+        ("x-fs-timestamp", "99999999999999999999999"),
+        ("x-fs-environment-epoch", "0"),
+        ("x-fs-environment-epoch", "01"),
+        ("x-fs-environment-epoch", "-1"),
+        ("x-fs-environment-epoch", "1.0"),
+        ("x-fs-key-ids", "x"),
+        ("x-fs-key-ids", &id.to_uppercase()),
+        ("x-fs-key-ids", &format!("{id},")),
+        ("x-fs-key-ids", &format!("{id},{id}")),
+        ("x-fs-key-ids", &format!("{id}, {}", "b".repeat(64))),
+        ("x-fs-key-ids", &format!("{},{id}", "b".repeat(64))),
+        ("x-fs-key-ids", &seventeen.join(",")),
     ] {
         let mut headers = member(&platform, Method::GET, "/").sign();
-        headers.insert(name, HeaderValue::from_static(value));
+        headers.insert(name, HeaderValue::from_str(value).unwrap());
         let result = check(&fs, &headers, Method::GET, "/", b"").await;
         assert_eq!(
             refusal(result),
             (ErrorCode::MalformedSignature, 401),
-            "{name}"
+            "{name}: {value}"
         );
     }
     let mut headers = member(&platform, Method::GET, "/").sign();
-    headers.insert("x-fs-signature", HeaderValue::from_static(""));
+    headers.insert("x-fs-signature-v2", HeaderValue::from_static(""));
     let result = check(&fs, &headers, Method::GET, "/", b"").await;
     assert_eq!(refusal(result), (ErrorCode::MissingSignature, 401));
+    assert!(platform.calls().is_empty());
 }
 
 #[tokio::test]
-async fn a_request_outside_the_replay_window_is_refused() {
+async fn a_request_outside_the_signature_window_is_refused() {
     let platform = Platform::new();
     let fs = platform.client();
     let now = SystemTime::now();
+    let expired = Some(ErrorCode::ExpiredSignature);
     let cases = [
-        (now - Duration::from_secs(290), None),
-        (now + Duration::from_secs(290), None),
-        (now - Duration::from_secs(303), Some(ErrorCode::ClockSkew)),
-        (now + Duration::from_secs(303), Some(ErrorCode::ClockSkew)),
-        (
-            now - Duration::from_secs(400),
-            Some(ErrorCode::ExpiredSignature),
-        ),
-        (
-            now + Duration::from_secs(400),
-            Some(ErrorCode::ExpiredSignature),
-        ),
+        (now - Duration::from_secs(50), None),
+        (now + Duration::from_secs(3), None),
+        (now - Duration::from_secs(90), expired),
+        (now + Duration::from_secs(30), expired),
     ];
     for (at, expected) in cases {
         let headers = member(&platform, Method::GET, "/").at(at).sign();
@@ -358,19 +367,17 @@ async fn a_request_outside_the_replay_window_is_refused() {
 }
 
 #[tokio::test]
-async fn the_replay_window_and_skew_allowance_are_exact() {
+async fn the_signature_window_and_skew_allowance_are_exact() {
     let platform = Platform::new();
     let clock = TestClock::new();
     let fs = clock.client(&platform);
-    let cases: [(i64, Option<ErrorCode>); 8] = [
-        (300, None),
-        (-300, None),
-        (301, Some(ErrorCode::ClockSkew)),
-        (-301, Some(ErrorCode::ClockSkew)),
-        (305, Some(ErrorCode::ClockSkew)),
-        (-305, Some(ErrorCode::ClockSkew)),
-        (306, Some(ErrorCode::ExpiredSignature)),
-        (-306, Some(ErrorCode::ExpiredSignature)),
+    let expired = Some(ErrorCode::ExpiredSignature);
+    let cases = [
+        (0_i64, None),
+        (65, None),
+        (-5, None),
+        (66, expired),
+        (-6, expired),
     ];
     for (seconds_ago, expected) in cases {
         let offset = Duration::from_secs(seconds_ago.unsigned_abs());
@@ -381,11 +388,13 @@ async fn the_replay_window_and_skew_allowance_are_exact() {
         };
         let headers = member(&platform, Method::GET, "/").at(at).sign();
         let result = check(&fs, &headers, Method::GET, "/", b"").await;
+        let refused = result.err();
         assert_eq!(
-            result.err().map(|error| error.code()),
+            refused.as_ref().map(Error::code),
             expected,
             "{seconds_ago}s ago"
         );
+        assert_eq!(refused.and_then(|error| error.reason()), None);
     }
 }
 
@@ -426,23 +435,38 @@ async fn the_signature_binds_the_exact_request() {
         );
     }
 
-    for name in [
-        "x-fs-request-id",
-        "x-fs-route-id",
-        "x-fs-policy-version",
-        "x-fs-environment-id",
-        "x-fs-context",
+    let id = "a".repeat(64);
+    for (name, value) in [
+        ("x-fs-request-id", "changed"),
+        ("x-fs-timestamp", "1800000000"),
+        ("x-fs-backend-id", "changed"),
+        ("x-fs-route-id", "changed"),
+        ("x-fs-policy-version", "changed"),
+        ("x-fs-environment-id", "changed"),
+        ("x-fs-environment-epoch", "2"),
+        ("x-fs-body-hash", id.as_str()),
+        ("x-fs-key-ids", id.as_str()),
+        ("x-fs-report-url", "https://elsewhere.test/reports"),
+        ("x-fs-report-url", "http://api.test/_fs/usage/reports"),
+        ("x-fs-report-url", "https://user@api.test/_fs/usage/reports"),
+        ("x-fs-context", "changed"),
     ] {
         let mut headers = sign();
-        headers.insert(name, HeaderValue::from_static("changed"));
+        headers.insert(name, HeaderValue::from_str(value).unwrap());
         let result = check(&fs, &headers, Method::POST, "/v1/a%20b?x=1&y=2", body).await;
         assert_eq!(refusal(result), (ErrorCode::BadSignature, 401), "{name}");
     }
 
-    let mut headers = sign();
-    headers.insert("x-fs-signature", HeaderValue::from_static("AAAA"));
-    let result = check(&fs, &headers, Method::POST, "/v1/a%20b?x=1&y=2", body).await;
-    assert_eq!(refusal(result), (ErrorCode::BadSignature, 401));
+    for signature in ["AAAA", "not base64!", "="] {
+        let mut headers = sign();
+        headers.insert("x-fs-signature-v2", HeaderValue::from_static(signature));
+        let result = check(&fs, &headers, Method::POST, "/v1/a%20b?x=1&y=2", body).await;
+        assert_eq!(
+            refusal(result),
+            (ErrorCode::BadSignature, 401),
+            "{signature}"
+        );
+    }
 
     let other_platform = Platform::new();
     let forged = member(&other_platform, Method::POST, "/v1/a%20b?x=1&y=2")
@@ -516,23 +540,19 @@ async fn a_request_for_another_business_or_backend_is_refused() {
         .sign();
     let result = check(&fs, &other_business, Method::GET, "/", b"").await;
     assert_eq!(refusal(result), (ErrorCode::RouteMismatch, 401));
-    // The business is checked before the signature, against what is cached.
-    assert_eq!(calls(&platform, JWKS), 0);
-    // An unknown backend id may be one Core added since startup, so it is
-    // checked only after the signature verified, with one refresh.
-    let other_backend = member(&platform, Method::GET, "/")
-        .backend("be_other")
-        .sign();
-    let result = check(&fs, &other_backend, Method::GET, "/", b"").await;
-    assert_eq!(refusal(result), (ErrorCode::RouteMismatch, 401));
+    // The configuration fixed which backend this is, so nothing is asked again.
+    for _ in 0..3 {
+        let other_backend = member(&platform, Method::GET, "/")
+            .backend("be_other")
+            .sign();
+        let result = check(&fs, &other_backend, Method::GET, "/", b"").await;
+        assert_eq!(refusal(result), (ErrorCode::RouteMismatch, 401));
+    }
+    assert_eq!(platform.calls(), [BOOTSTRAP]);
 }
 
-// A key's backend ids can grow while the process runs (a new preview
-// deployment bound to the same origin). The gateway signs requests for the
-// new id at once, so an unknown id triggers one rate-limited refresh, and
-// only after the signature has verified.
 #[tokio::test]
-async fn a_backend_added_after_startup_is_accepted_after_one_refresh() {
+async fn an_unknown_environment_with_a_bad_signature_never_refreshes() {
     let platform = Platform::new();
     let fs = platform.client();
     check(
@@ -544,42 +564,9 @@ async fn a_backend_added_after_startup_is_accepted_after_one_refresh() {
     )
     .await
     .unwrap();
-    assert_eq!(calls(&platform, BOOTSTRAP), 1);
-    platform.update_config(|config| {
-        config["backendIds"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!("be_preview"));
-    });
-    let headers = member(&platform, Method::GET, "/")
-        .backend("be_preview")
-        .sign();
-    let verified = check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
-    assert_eq!(verified.backend_id(), "be_preview");
-    assert_eq!(calls(&platform, BOOTSTRAP), 2);
-}
-
-#[tokio::test]
-async fn an_unknown_backend_with_a_bad_signature_never_refreshes() {
-    let platform = Platform::new();
-    let fs = platform.client();
-    check(
-        &fs,
-        &member(&platform, Method::GET, "/").sign(),
-        Method::GET,
-        "/",
-        b"",
-    )
-    .await
-    .unwrap();
-    platform.update_config(|config| {
-        config["backendIds"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!("be_preview"));
-    });
+    platform.add_preview("env_new", "pr-1", None);
     let mut headers = member(&platform, Method::GET, "/")
-        .backend("be_preview")
+        .environment("env_new")
         .sign();
     headers.insert("x-fs-request-id", "req_tampered".parse().unwrap());
     let result = check(&fs, &headers, Method::GET, "/", b"").await;
@@ -587,31 +574,8 @@ async fn an_unknown_backend_with_a_bad_signature_never_refreshes() {
     assert_eq!(calls(&platform, BOOTSTRAP), 1);
 }
 
-#[tokio::test]
-async fn unknown_backend_refreshes_are_rate_limited() {
-    let platform = Platform::new();
-    let fs = platform.client();
-    check(
-        &fs,
-        &member(&platform, Method::GET, "/").sign(),
-        Method::GET,
-        "/",
-        b"",
-    )
-    .await
-    .unwrap();
-    for _ in 0..20 {
-        let headers = member(&platform, Method::GET, "/")
-            .backend("be_flood")
-            .sign();
-        let result = check(&fs, &headers, Method::GET, "/", b"").await;
-        assert_eq!(refusal(result), (ErrorCode::RouteMismatch, 401));
-    }
-    assert_eq!(calls(&platform, BOOTSTRAP), 2);
-}
-
 // A later gate reads the refresh this request already made, even when its own
-// rate-limit slot is spent: the backend gate's refresh found the new route too.
+// rate-limit slot is spent: the environment gate's refresh found the new route too.
 #[tokio::test]
 async fn a_later_gate_reuses_the_requests_refresh_when_its_slot_is_spent() {
     let platform = Platform::new();
@@ -631,18 +595,17 @@ async fn a_later_gate_reuses_the_requests_refresh_when_its_slot_is_spent() {
     let result = check(&fs, &early, Method::GET, "/", b"").await;
     assert_eq!(refusal(result).0, ErrorCode::RouteUnknown);
     assert_eq!(calls(&platform, BOOTSTRAP), 2);
+    platform.add_preview("env_new", "pr-1", None);
     platform.update_config(|config| {
-        config["backendIds"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!("be_preview"));
         config["routes"]
             .as_array_mut()
             .unwrap()
             .push(json!({ "id": "route_new" }));
     });
-    let headers = member(&platform, Method::GET, "/")
-        .backend("be_preview")
+    let headers = platform
+        .request(Method::GET, "/")
+        .environment("env_new")
+        .member("org_1", "mem_1", &[])
         .route("route_new")
         .sign();
     let verified = check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
@@ -651,7 +614,7 @@ async fn a_later_gate_reuses_the_requests_refresh_when_its_slot_is_spent() {
 }
 
 #[tokio::test]
-async fn an_unknown_backend_and_route_share_one_refresh() {
+async fn an_unknown_environment_and_route_share_one_refresh() {
     let platform = Platform::new();
     let fs = platform.client();
     check(
@@ -663,14 +626,11 @@ async fn an_unknown_backend_and_route_share_one_refresh() {
     )
     .await
     .unwrap();
-    platform.update_config(|config| {
-        config["backendIds"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!("be_preview"));
-    });
-    let headers = member(&platform, Method::GET, "/")
-        .backend("be_preview")
+    platform.add_preview("env_new", "pr-1", None);
+    let headers = platform
+        .request(Method::GET, "/")
+        .environment("env_new")
+        .member("org_1", "mem_1", &[])
         .route("route_new")
         .sign();
     let result = check(&fs, &headers, Method::GET, "/", b"").await;
@@ -679,17 +639,25 @@ async fn an_unknown_backend_and_route_share_one_refresh() {
 }
 
 #[tokio::test]
-async fn an_unknown_key_is_refused_and_not_looked_up_again() {
+async fn a_request_for_another_secret_key_is_refused_with_no_further_call() {
     let platform = Platform::new();
     let fs = platform.client();
     for _ in 0..3 {
         let headers = member(&platform, Method::GET, "/")
-            .key_id("rotated-away")
+            .secret_key(OTHER_SECRET_KEY)
             .sign();
-        let result = check(&fs, &headers, Method::GET, "/", b"").await;
-        assert_eq!(refusal(result), (ErrorCode::UnknownKeyId, 401));
+        let error = check(&fs, &headers, Method::GET, "/", b"")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.code(), error.reason()),
+            (
+                ErrorCode::UnknownKeyId,
+                Some(SignatureRefusalReason::KeyNotAuthorized)
+            )
+        );
     }
-    assert_eq!(calls(&platform, JWKS), 1);
+    assert_eq!(platform.calls(), [BOOTSTRAP]);
 }
 
 #[tokio::test]
@@ -1030,22 +998,13 @@ async fn a_rejected_secret_key_and_an_unavailable_platform_are_reported() {
         (ErrorCode::JwksUnavailable, 401)
     );
     check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
-
-    let platform = Platform::new();
-    platform.fail_next(JWKS, 1, StatusCode::INTERNAL_SERVER_ERROR);
-    let fs = platform.client();
-    let headers = member(&platform, Method::GET, "/").sign();
-    let error = check(&fs, &headers, Method::GET, "/", b"")
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), ErrorCode::JwksUnavailable);
 }
 
 #[tokio::test]
 async fn an_invalid_configuration_is_refused() {
     for change in [
-        (|config: &mut Value| config["backendIds"] = json!([])) as fn(&mut Value),
-        |config| config["backendIds"] = json!(["be_other"]),
+        (|config: &mut Value| config["backend"]["id"] = json!("")) as fn(&mut Value),
+        |config| config["business"]["id"] = json!(""),
         |config| config["lock"] = Value::Null,
         |config| config["environments"] = Value::Null,
         |config| config["environments"][0]["id"] = json!("env_1"),
@@ -1064,40 +1023,9 @@ async fn an_invalid_configuration_is_refused() {
 }
 
 #[tokio::test]
-async fn cached_keys_outlive_a_failed_refresh_until_the_hard_limit() {
+async fn a_cached_configuration_outlives_its_due_refresh_by_five_minutes() {
     let platform = Platform::new();
-    let clock = TestClock::new();
-    let fs = clock.client(&platform);
-    let verify = || {
-        let headers = member(&platform, Method::GET, "/").at(clock.now()).sign();
-        let fs = fs.clone();
-        async move { check(&fs, &headers, Method::GET, "/", b"").await }
-    };
-    verify().await.unwrap();
-    assert_eq!(calls(&platform, JWKS), 1);
-
-    clock.advance(4 * 60);
-    verify().await.unwrap();
-    assert_eq!(calls(&platform, JWKS), 1);
-
-    clock.advance(2 * 60);
-    verify().await.unwrap();
-    assert_eq!(calls(&platform, JWKS), 2);
-
-    platform.fail_next(JWKS, 100, StatusCode::SERVICE_UNAVAILABLE);
-    clock.advance(6 * 60);
-    verify().await.unwrap();
-    clock.advance(10 * 60);
-    assert_eq!(
-        verify().await.unwrap_err().code(),
-        ErrorCode::JwksUnavailable
-    );
-}
-
-#[tokio::test]
-async fn a_cached_configuration_outlives_a_failed_refresh_for_five_minutes() {
-    let platform = Platform::new();
-    platform.update_config(|config| config["refreshAfterSeconds"] = json!(60));
+    platform.update_config(|config| config["refreshAfterSeconds"] = json!(3600));
     let clock = TestClock::new();
     let fs = clock.client(&platform);
     let verify = || {
@@ -1111,13 +1039,27 @@ async fn a_cached_configuration_outlives_a_failed_refresh_for_five_minutes() {
     assert_eq!(calls(&platform, BOOTSTRAP), 1);
 
     platform.fail_next(BOOTSTRAP, 100, StatusCode::SERVICE_UNAVAILABLE);
-    clock.advance(60);
+    clock.advance(3600 + 299 - 30);
     verify().await.unwrap();
     assert_eq!(calls(&platform, BOOTSTRAP), 2);
 
-    clock.advance(300);
+    clock.advance(2);
     let error = verify().await.unwrap_err();
     assert_eq!(error.code(), ErrorCode::JwksUnavailable);
+}
+
+#[tokio::test]
+async fn a_caller_that_leaves_does_not_stop_the_shared_load() {
+    let platform = Platform::new();
+    platform.set_latency(Duration::from_millis(300));
+    let fs = platform.client();
+    for _ in 0..3 {
+        let headers = member(&platform, Method::GET, "/").sign();
+        let request = check(&fs, &headers, Method::GET, "/", b"");
+        let _ = tokio::time::timeout(Duration::from_millis(120), request).await;
+    }
+    fs.ready().await.unwrap();
+    assert_eq!(calls(&platform, BOOTSTRAP), 1);
 }
 
 async fn verified_with_lane(platform: &Platform, fs: &Client) -> (Context, ResponseLane) {
@@ -1384,6 +1326,175 @@ async fn finish_reports_an_unended_meter_and_shutdown_waits_for_it() {
 }
 
 #[tokio::test]
+async fn flush_waits_for_deliveries_and_leaves_the_client_open() {
+    let platform = Platform::new();
+    let fs = platform.client();
+    for want in 1..=2 {
+        let (verified, lane) = verified_with_lane(&platform, &fs).await;
+        let meter = verified.meter_stream();
+        meter
+            .add(Usage::meter("tokens").value("output_tokens", 5))
+            .unwrap();
+        let _ = lane.close();
+        verified.finish();
+        // The delivery has started and not finished: no time is too little.
+        assert!(fs.flush(Duration::from_secs(5)).await);
+        assert_eq!(platform.reports().len(), want);
+    }
+    // Work that outlasts the timeout: flush says so and leaves it running.
+    let unfinished = crate::shared::Pending::new(&fs.shared);
+    assert!(!fs.flush(Duration::from_millis(20)).await);
+    drop(unfinished);
+    // Flushing is not stopping: nothing told the platform this process left.
+    assert!(!platform.calls().contains(&HEALTH));
+    assert!(fs.flush(Duration::from_secs(5)).await);
+}
+
+/// What a body is refused for says something about the app behind the SDK:
+/// that it read the body first, or how large a body it takes. Only a sender
+/// whose signature holds is told.
+#[tokio::test]
+async fn a_body_is_refused_for_itself_only_after_the_signature_holds() {
+    let platform = Platform::new();
+    let fs = platform.client();
+    let body = br#"{"n":1}"#;
+    let declare = |mut headers: HeaderMap| {
+        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("7"));
+        headers
+    };
+
+    let forged = declare(
+        member(&platform, Method::POST, "/v1/runs")
+            .body(body)
+            .sent_as("another-request")
+            .sign(),
+    );
+    // Seven bytes declared and none left: something read the body first.
+    let result = check(&fs, &forged, Method::POST, "/v1/runs", b"").await;
+    assert_eq!(refusal(result), (ErrorCode::BadSignature, 401));
+    let oversized = vec![b'x'; MAX_BODY_BYTES + 1];
+    let result = check(&fs, &forged, Method::POST, "/v1/runs", &oversized).await;
+    assert_eq!(refusal(result), (ErrorCode::BadSignature, 401));
+
+    let signed = declare(
+        member(&platform, Method::POST, "/v1/runs")
+            .body(body)
+            .sign(),
+    );
+    let result = check(&fs, &signed, Method::POST, "/v1/runs", b"").await;
+    assert_eq!(refusal(result), (ErrorCode::RawBodyUnavailable, 400));
+    check(&fs, &signed, Method::POST, "/v1/runs", body)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_signature_is_proven_from_the_headers_alone() {
+    let platform = Platform::new();
+    let fs = platform.client();
+    let request = |headers, body| IncomingRequest {
+        method: Method::POST,
+        path: "/v1/runs",
+        raw_query: "",
+        headers,
+        body,
+        response: None,
+    };
+    let body = br#"{"n":1}"#;
+
+    let wrong = member(&platform, Method::POST, "/v1/runs")
+        .body(body)
+        .sent_as("another-request")
+        .sign();
+    let refused = fs
+        .check_signature(request(&wrong, IncomingBody::Exempt))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::BadSignature);
+
+    let signed = member(&platform, Method::POST, "/v1/runs")
+        .body(body)
+        .sign();
+    let proof = fs
+        .check_signature(request(&signed, IncomingBody::Exempt))
+        .await
+        .unwrap();
+    let tampered = fs
+        .verify_checked(proof, request(&signed, IncomingBody::Bytes(b"{}")))
+        .await
+        .unwrap_err();
+    assert_eq!(tampered.code(), ErrorCode::BodyHashMismatch);
+
+    // A proof for one request proves nothing about another.
+    let proof = fs
+        .check_signature(request(&signed, IncomingBody::Exempt))
+        .await
+        .unwrap();
+    let other = fs
+        .verify_checked(proof, request(&wrong, IncomingBody::Bytes(body)))
+        .await
+        .unwrap_err();
+    assert_eq!(other.code(), ErrorCode::BadSignature);
+
+    let proof = fs
+        .check_signature(request(&signed, IncomingBody::Exempt))
+        .await
+        .unwrap();
+    assert!(fs
+        .verify_checked(proof, request(&signed, IncomingBody::Bytes(body)))
+        .await
+        .is_ok());
+}
+
+// Signed as having no body. A body was added on the way, and a layer mounted
+// in front read it, leaving nothing to verify.
+#[tokio::test]
+async fn a_body_read_before_verification_is_refused() {
+    let platform = Platform::new();
+    let fs = platform.client();
+    let mut headers = member(&platform, Method::POST, "/v1/runs").sign();
+    headers.insert(http::header::CONTENT_LENGTH, "14".parse().unwrap());
+    let refused = check(&fs, &headers, Method::POST, "/v1/runs", b"")
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::RawBodyUnavailable);
+}
+
+// A request id is remembered only as long as the signature's window. A body
+// that arrives after the window closed is refused, or a captured request could
+// be replayed by sending its headers in time and its body late.
+#[tokio::test]
+async fn a_body_that_arrives_after_the_window_is_refused() {
+    let platform = Platform::new();
+    let clock = TestClock::new();
+    let fs = clock.client(&platform);
+    let body = br#"{"n":1}"#;
+    let signed = member(&platform, Method::POST, "/v1/runs")
+        .body(body)
+        .at(clock.now())
+        .sign();
+    let request = |body| IncomingRequest {
+        method: Method::POST,
+        path: "/v1/runs",
+        raw_query: "",
+        headers: &signed,
+        body,
+        response: None,
+    };
+
+    let proof = fs
+        .check_signature(request(IncomingBody::Exempt))
+        .await
+        .unwrap();
+    clock.advance(66);
+    let stale = fs
+        .verify_checked(proof, request(IncomingBody::Bytes(body)))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code(), ErrorCode::ExpiredSignature);
+}
+
+#[tokio::test]
 async fn an_unended_meter_rides_the_headers_when_the_response_is_complete() {
     let platform = Platform::new();
     let fs = platform.client();
@@ -1627,52 +1738,6 @@ async fn abandoned_usage_survives_a_later_report_that_cannot_be_merged() {
 }
 
 #[tokio::test]
-async fn hanging_up_does_not_cancel_a_key_fetch_or_reset_its_limit() {
-    let platform = Platform::new();
-    let clock = TestClock::new();
-    let fs = clock.client(&platform);
-    let warm = member(&platform, Method::GET, "/").at(clock.now()).sign();
-    check(&fs, &warm, Method::GET, "/", b"").await.unwrap();
-    clock.advance(11);
-    platform.set_latency(Duration::from_millis(40));
-    for _ in 0..5 {
-        let headers = member(&platform, Method::GET, "/")
-            .at(clock.now())
-            .key_id("unknown")
-            .sign();
-        let hung_up = tokio::time::timeout(
-            Duration::from_millis(5),
-            check(&fs, &headers, Method::GET, "/", b""),
-        )
-        .await;
-        assert!(hung_up.is_err());
-    }
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(
-        calls(&platform, JWKS),
-        2,
-        "each abandoned request fetched the keys again"
-    );
-}
-
-#[tokio::test]
-async fn a_failed_first_key_fetch_is_reported_as_unavailable_and_retried_soon() {
-    let platform = Platform::new();
-    let clock = TestClock::new();
-    let fs = clock.client(&platform);
-    platform.fail_next(JWKS, 1, StatusCode::SERVICE_UNAVAILABLE);
-    for _ in 0..3 {
-        let headers = member(&platform, Method::GET, "/").at(clock.now()).sign();
-        let result = check(&fs, &headers, Method::GET, "/", b"").await;
-        assert_eq!(refusal(result).0, ErrorCode::JwksUnavailable);
-    }
-    assert_eq!(calls(&platform, JWKS), 1);
-    clock.advance(1);
-    let headers = member(&platform, Method::GET, "/").at(clock.now()).sign();
-    check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
-}
-
-#[tokio::test]
 async fn sent_headers_are_not_delivered_again() {
     use crate::integration::ResponseGuard;
     let platform = Platform::new();
@@ -1717,13 +1782,12 @@ async fn a_meter_someone_still_holds_is_not_ended_with_the_response_head() {
 #[tokio::test]
 async fn a_request_signed_ahead_of_our_clock_cannot_be_replayed_while_it_is_valid() {
     let platform = Platform::new();
-    platform.update_config(|config| config["verification"]["replayWindowSeconds"] = json!(900));
     let clock = TestClock::new();
     let fs = clock.client(&platform);
-    let ahead = clock.now() + Duration::from_secs(250);
+    let ahead = clock.now() + Duration::from_secs(4);
     let headers = member(&platform, Method::GET, "/").at(ahead).sign();
     check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
-    for seconds in [310, 200] {
+    for seconds in [30, 39] {
         clock.advance(seconds);
         let replay = check(&fs, &headers, Method::GET, "/", b"").await;
         assert_eq!(
@@ -1732,49 +1796,9 @@ async fn a_request_signed_ahead_of_our_clock_cannot_be_replayed_while_it_is_vali
             "after {seconds}s more"
         );
     }
-    clock.advance(60);
+    clock.advance(1);
     let expired = check(&fs, &headers, Method::GET, "/", b"").await;
-    assert_eq!(
-        refusal(expired).0,
-        ErrorCode::ExpiredSignature,
-        "the platform cannot widen the window"
-    );
-}
-
-#[tokio::test]
-async fn unknown_key_ids_and_failed_refreshes_cannot_drive_calls_to_the_platform() {
-    let platform = Platform::new();
-    let clock = TestClock::new();
-    let fs = clock.client(&platform);
-    for kid in ["a", "b", "a", "c", "b"] {
-        let headers = member(&platform, Method::GET, "/")
-            .at(clock.now())
-            .key_id(kid)
-            .sign();
-        let result = check(&fs, &headers, Method::GET, "/", b"").await;
-        assert_eq!(refusal(result).0, ErrorCode::UnknownKeyId);
-    }
-    assert_eq!(calls(&platform, JWKS), 1);
-
-    let verify = || {
-        let headers = member(&platform, Method::GET, "/").at(clock.now()).sign();
-        let fs = fs.clone();
-        async move { check(&fs, &headers, Method::GET, "/", b"").await }
-    };
-    verify().await.unwrap();
-    clock.advance(6 * 60);
-    platform.fail_next(JWKS, 100, StatusCode::SERVICE_UNAVAILABLE);
-    for _ in 0..5 {
-        verify().await.unwrap();
-    }
-    assert_eq!(
-        calls(&platform, JWKS),
-        2,
-        "one failed refresh, then the interval applies"
-    );
-    clock.advance(11);
-    verify().await.unwrap();
-    assert_eq!(calls(&platform, JWKS), 3);
+    assert_eq!(refusal(expired).0, ErrorCode::ExpiredSignature);
 }
 
 #[tokio::test]
@@ -1819,33 +1843,6 @@ async fn a_caller_that_goes_away_does_not_abandon_the_shared_refresh() {
     assert_eq!(calls(&platform, BOOTSTRAP), 2);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_deliveries_share_one_failed_secret_fetch() {
-    let platform = Platform::new();
-    platform.fail_next(SECRETS, 1000, StatusCode::SERVICE_UNAVAILABLE);
-    platform.set_latency(Duration::from_millis(30));
-    let fs = platform.client();
-    let deliveries: Vec<_> = (0..20)
-        .map(|_| {
-            let (fs, delivery) = (
-                fs.clone(),
-                platform
-                    .webhook(WebhookEventType::PaymentFailed, json!({}))
-                    .sign(),
-            );
-            tokio::spawn(async move { deliver(&fs, &delivery).await.0 })
-        })
-        .collect();
-    for delivery in deliveries {
-        assert_eq!(delivery.await.unwrap(), 503);
-    }
-    assert!(
-        calls(&platform, SECRETS) <= 2,
-        "{} fetches",
-        calls(&platform, SECRETS)
-    );
-}
-
 #[tokio::test]
 async fn a_webhook_handler_finishes_when_the_sender_stops_waiting() {
     let platform = Platform::new();
@@ -1885,7 +1882,7 @@ async fn the_test_platform_records_one_well_formed_report_per_request() {
     let platform = Platform::new();
     let post = |event: Value| {
         let body = event.to_string();
-        let request = http::Request::post("http://platform.test/v1/metering/events")
+        let request = http::Request::post("https://api.test/_fs/usage/reports")
             .header("authorization", format!("Bearer {}", testing::SECRET_KEY))
             .header(
                 "x-fs-metering-sig",
@@ -1991,7 +1988,7 @@ async fn a_platform_webhook_runs_its_handler() {
         .webhook(WebhookEventType::PaymentFailed, json!({}))
         .sign();
     assert_eq!(deliver(&fs, &second).await.1["kind"], "ignored");
-    assert_eq!(calls(&platform, SECRETS), 1);
+    assert_eq!(platform.calls(), [BOOTSTRAP]);
 }
 
 #[tokio::test]
@@ -2064,6 +2061,66 @@ async fn only_post_is_accepted_on_the_webhook_path() {
 }
 
 #[tokio::test]
+async fn a_webhook_with_missing_or_malformed_headers_is_refused() {
+    let platform = Platform::new();
+    let handled = Arc::new(AtomicUsize::new(0));
+    let webhooks = counting(
+        Webhooks::new(),
+        WebhookEventType::SubscriptionCreated,
+        &handled,
+    );
+    let fs = platform
+        .client_builder()
+        .webhooks(webhooks)
+        .build()
+        .unwrap();
+    let good = || {
+        platform
+            .webhook(WebhookEventType::SubscriptionCreated, json!({}))
+            .sign()
+    };
+    for name in [
+        "x-fs-webhook-id",
+        "x-fs-webhook-timestamp",
+        "x-fs-webhook-signature",
+        "x-fs-certificate",
+        "x-fs-key-ids",
+    ] {
+        let mut missing = good();
+        missing.headers.remove(name);
+        assert_eq!(
+            deliver(&fs, &missing).await,
+            (400, json!({ "error": "missing_headers" })),
+            "{name}"
+        );
+    }
+    let mut unreadable_keys = good();
+    unreadable_keys
+        .headers
+        .insert("x-fs-key-ids", HeaderValue::from_static("x"));
+    assert_eq!(
+        deliver(&fs, &unreadable_keys).await,
+        (400, json!({ "error": "missing_headers" }))
+    );
+
+    for timestamp in ["soon", "-1", "+1", "1e9", "1234567890123"] {
+        let mut not_a_time = good();
+        not_a_time.headers.insert(
+            "x-fs-webhook-timestamp",
+            HeaderValue::from_static(timestamp),
+        );
+        assert_eq!(
+            deliver(&fs, &not_a_time).await,
+            (401, json!({ "error": "invalid_timestamp" })),
+            "{timestamp}"
+        );
+    }
+
+    assert_eq!(handled.load(Ordering::SeqCst), 0);
+    assert!(platform.calls().is_empty());
+}
+
+#[tokio::test]
 async fn a_webhook_that_does_not_verify_is_refused() {
     let platform = Platform::new();
     let handled = Arc::new(AtomicUsize::new(0));
@@ -2087,23 +2144,7 @@ async fn a_webhook_that_does_not_verify_is_refused() {
         .unwrap()
         .as_secs();
 
-    let mut missing = good();
-    missing.headers.remove("webhook-signature");
-    assert_eq!(
-        deliver(&fs, &missing).await,
-        (400, json!({ "error": "missing_headers" }))
-    );
-
-    let mut not_a_time = good();
-    not_a_time
-        .headers
-        .insert("webhook-timestamp", HeaderValue::from_static("soon"));
-    assert_eq!(
-        deliver(&fs, &not_a_time).await,
-        (401, json!({ "error": "invalid_timestamp" }))
-    );
-
-    for timestamp in [now - 400, now + 400] {
+    for timestamp in [now - 90, now + 30] {
         let stale = platform
             .webhook(WebhookEventType::SubscriptionCreated, json!({}))
             .timestamp(timestamp)
@@ -2114,13 +2155,46 @@ async fn a_webhook_that_does_not_verify_is_refused() {
         );
     }
 
-    let forged = testing::webhook(WebhookEventType::SubscriptionCreated, json!({}))
-        .secret("fswh_Zm9yZ2VkLWZvcmdlZC1mb3JnZWQtZm9yZ2VkLTMyYg==")
-        .sign();
-    assert_eq!(
-        deliver(&fs, &forged).await,
-        (401, json!({ "error": "no_matching_signature" }))
+    let another_platform = Platform::new();
+    let request_headers = platform.request(Method::POST, "/").sign();
+    let mut request_certificate = good();
+    request_certificate.headers.insert(
+        "x-fs-certificate",
+        request_headers["x-fs-certificate"].clone(),
     );
+    let mut unreadable_certificate = good();
+    unreadable_certificate
+        .headers
+        .insert("x-fs-certificate", HeaderValue::from_static("x.y"));
+    let mut unreadable_signature = good();
+    unreadable_signature.headers.insert(
+        "x-fs-webhook-signature",
+        HeaderValue::from_static("not base64!"),
+    );
+    for (why, delivery) in [
+        (
+            "another root",
+            another_platform
+                .webhook(WebhookEventType::SubscriptionCreated, json!({}))
+                .sign(),
+        ),
+        (
+            "another secret key",
+            platform
+                .webhook(WebhookEventType::SubscriptionCreated, json!({}))
+                .secret_key(OTHER_SECRET_KEY)
+                .sign(),
+        ),
+        ("a certificate for requests", request_certificate),
+        ("an unreadable certificate", unreadable_certificate),
+        ("an unreadable signature", unreadable_signature),
+    ] {
+        assert_eq!(
+            deliver(&fs, &delivery).await,
+            (401, json!({ "error": "no_matching_signature" })),
+            "{why}"
+        );
+    }
 
     let mut tampered = good();
     tampered.body = tampered
@@ -2134,17 +2208,16 @@ async fn a_webhook_that_does_not_verify_is_refused() {
     let mut swapped = good();
     swapped
         .headers
-        .insert("webhook-id", HeaderValue::from_static("another"));
+        .insert("x-fs-webhook-id", HeaderValue::from_static("another"));
     assert_eq!(
         deliver(&fs, &swapped).await,
         (401, json!({ "error": "no_matching_signature" }))
     );
 
     assert_eq!(handled.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        calls(&platform, SECRETS),
-        2,
-        "a signature miss refreshes once per window"
+    assert!(
+        platform.calls().is_empty(),
+        "a delivery that does not verify reached the platform"
     );
 }
 
@@ -2158,36 +2231,22 @@ async fn a_verified_webhook_with_a_bad_envelope_is_refused() {
         .webhooks(webhooks)
         .build()
         .unwrap();
-    let secret = platform.webhook_secret().to_owned();
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
     let raw = |id: &str, body: &str| {
-        let mut delivery = platform
+        platform
             .webhook(WebhookEventType::PaymentFailed, json!({}))
             .id(id)
-            .sign();
-        let signature = webhooks::signature_header(&[&secret], id, now, body.as_bytes());
-        delivery.headers.insert(
-            "webhook-signature",
-            HeaderValue::from_str(&signature).unwrap(),
-        );
-        delivery
-            .headers
-            .insert("webhook-timestamp", HeaderValue::from(now));
-        delivery.body = body.to_owned();
-        delivery
+            .sign_body(body)
     };
 
-    assert_eq!(
-        deliver(&fs, &raw("d1", "{nope")).await,
-        (400, json!({ "error": "invalid_json" }))
-    );
-    assert_eq!(
-        deliver(&fs, &raw("d2", "[]")).await,
-        (400, json!({ "error": "invalid_envelope" }))
-    );
+    // The signature names what the body says it is for, so a body that says
+    // nothing was never signed.
+    for body in ["{nope", "[]", "{}", r#"{"type":"payment.failed"}"#] {
+        assert_eq!(
+            deliver(&fs, &raw("d1", body)).await,
+            (401, json!({ "error": "no_matching_signature" })),
+            "{body}"
+        );
+    }
 
     let envelope = |id: &str, change: fn(&mut Value)| {
         let mut body: Value = serde_json::from_str(
@@ -2259,43 +2318,6 @@ async fn a_verified_webhook_with_a_bad_envelope_is_refused() {
 }
 
 #[tokio::test]
-async fn a_webhook_for_an_environment_the_secret_does_not_cover_is_refused() {
-    let platform = Platform::new();
-    platform.update_config(|config| {
-        config["environments"].as_array_mut().unwrap().push(json!({
-            "id": "env_1", "slug": "pr-1", "name": "pr-1", "kind": "preview", "branch": "pr-1",
-        }));
-    });
-    platform.set_webhook_environments(&[None]);
-    let handled = Arc::new(AtomicUsize::new(0));
-    let webhooks = counting(
-        Webhooks::new(),
-        WebhookEventType::SubscriptionCreated,
-        &handled,
-    );
-    let fs = platform
-        .client_builder()
-        .webhooks(webhooks)
-        .build()
-        .unwrap();
-    let preview = platform
-        .webhook(WebhookEventType::SubscriptionCreated, json!({}))
-        .preview("env_1", "pr-1", "pr-1")
-        .sign();
-    assert_eq!(
-        deliver(&fs, &preview).await,
-        (401, json!({ "error": "environment_mismatch" }))
-    );
-    assert_eq!(handled.load(Ordering::SeqCst), 0);
-
-    let production = platform
-        .webhook(WebhookEventType::SubscriptionCreated, json!({}))
-        .sign();
-    assert_eq!(deliver(&fs, &production).await.0, 200);
-    assert_eq!(handled.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
 async fn unknown_events_are_acknowledged_and_failing_handlers_are_retried() {
     let platform = Platform::new();
     let unknown = Arc::new(AtomicUsize::new(0));
@@ -2340,7 +2362,7 @@ async fn unknown_events_are_acknowledged_and_failing_handlers_are_retried() {
 }
 
 #[tokio::test]
-async fn webhook_bodies_are_capped_and_secret_failures_are_reported() {
+async fn webhook_bodies_are_capped_and_an_unavailable_platform_are_reported() {
     let platform = Platform::new();
     let fs = platform
         .client_builder()
@@ -2357,14 +2379,14 @@ async fn webhook_bodies_are_capped_and_secret_failures_are_reported() {
     assert!(platform.calls().is_empty());
 
     let platform = Platform::new();
-    platform.fail_next(SECRETS, 1, StatusCode::FORBIDDEN);
+    platform.fail_next(BOOTSTRAP, 1, StatusCode::SERVICE_UNAVAILABLE);
     let fs = platform.client();
     let delivery = platform
         .webhook(WebhookEventType::SubscriptionCreated, json!({}))
         .sign();
     assert_eq!(
         deliver(&fs, &delivery).await,
-        (503, json!({ "error": "webhook_secrets_unavailable" }))
+        (401, json!({ "error": "jwks_unavailable" }))
     );
     assert_eq!(deliver(&fs, &delivery).await.0, 200);
 }
@@ -2474,10 +2496,10 @@ async fn a_key_serves_only_the_environments_in_its_scope() {
 }
 
 /// Which of production, preview A and preview B a client limited to
-/// `environments` accepts, for requests and for webhooks.
+/// `environment` accepts, for requests and for webhooks.
 async fn served(
     platform: &Platform,
-    environments: Option<&[EnvironmentSelector]>,
+    environment: Option<&EnvironmentSelector>,
 ) -> [(bool, bool); 3] {
     let handled = Arc::new(AtomicUsize::new(0));
     let webhooks = counting(
@@ -2486,8 +2508,8 @@ async fn served(
         &handled,
     );
     let mut builder = platform.client_builder().webhooks(webhooks);
-    if let Some(names) = environments {
-        builder = builder.environments(names.to_vec());
+    if let Some(environment) = environment {
+        builder = builder.environment(environment.clone());
     }
     let fs = builder.build().unwrap();
     let mut accepted = [(false, false); 3];
@@ -2520,57 +2542,41 @@ async fn served(
 }
 
 #[tokio::test]
-async fn a_client_can_be_limited_in_code_to_some_environments() {
-    use EnvironmentSelector::{AllPreviews, Preview, Production};
+async fn a_client_can_be_limited_in_code_to_one_environment() {
     const YES: (bool, bool) = (true, true);
     const NO: (bool, bool) = (false, false);
-    let preview = |name: &str| Preview(name.to_owned());
+    let production = EnvironmentSelector::production();
+    let preview = EnvironmentSelector::preview;
     let platform = with_two_previews();
     let cases = [
-        (vec![Production], [YES, NO, NO]),
-        (vec![preview("pr-1")], [NO, YES, NO]),
-        (vec![preview("env_b")], [NO, NO, YES]),
-        // A preview name is data, never a keyword.
-        (vec![preview("production")], [NO, NO, NO]),
-        (vec![AllPreviews], [NO, YES, YES]),
-        (vec![Production, preview("pr-2")], [YES, NO, YES]),
+        (production.clone(), [YES, NO, NO]),
+        (preview("pr-1"), [NO, YES, NO]),
+        (preview("env_b"), [NO, NO, YES]),
         // A name no environment has is not an error; it never matches.
-        (vec![preview("pr-gone"), preview("env_a")], [NO, YES, NO]),
+        (preview("pr-gone"), [NO, NO, NO]),
     ];
     assert_eq!(served(&platform, None).await, [YES, YES, YES]);
-    for (selectors, expected) in cases {
+    for (selector, expected) in cases {
         assert_eq!(
-            served(&platform, Some(&selectors)).await,
+            served(&platform, Some(&selector)).await,
             expected,
-            "{selectors:?}"
+            "{selector:?}"
         );
     }
 
     // It only narrows: a production-only key stays production-only.
-    let production = with_two_previews();
-    production.serve_production_only();
-    let widest = [Production, AllPreviews, preview("pr-1")];
-    assert_eq!(served(&production, Some(&widest)).await, [YES, NO, NO]);
+    let limited_key = with_two_previews();
+    limited_key.serve_production_only();
+    assert_eq!(served(&limited_key, Some(&production)).await, [YES, NO, NO]);
     assert_eq!(
-        served(&production, Some(&[AllPreviews])).await,
+        served(&limited_key, Some(&preview("pr-1"))).await,
         [NO, NO, NO]
     );
 
-    for invalid in [Vec::new(), vec![Production, preview("")]] {
-        let error = platform
-            .client_builder()
-            .environments(invalid)
-            .build()
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("environments must hold"),
-            "{error}"
-        );
-    }
     // Readiness and health are unaffected.
     let limited = platform
         .client_builder()
-        .environments([preview("pr-1")])
+        .environment(preview("pr-1"))
         .build()
         .unwrap();
     limited.ready().await.unwrap();
@@ -2713,14 +2719,61 @@ impl WebhookStore for SharedLease {
     }
 }
 
+/// A store with a bug: `claim` panics unless `claims`, and `settle` always does.
+struct PanickingStore {
+    claims: bool,
+}
+
+impl WebhookStore for PanickingStore {
+    fn claim<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<WebhookClaim, BoxError>> {
+        assert!(self.claims, "store bug");
+        Box::pin(async {
+            Ok(WebhookClaim::Fresh {
+                token: "lease".into(),
+            })
+        })
+    }
+
+    fn settle<'a>(
+        &'a self,
+        _id: &'a str,
+        _token: &'a str,
+        _outcome: WebhookSettlement,
+    ) -> BoxFuture<'a, Result<(), BoxError>> {
+        Box::pin(async { panic!("store bug") })
+    }
+}
+
+#[tokio::test]
+async fn a_webhook_store_that_panics_does_not_escape() {
+    let platform = Platform::new();
+    for (claims, status) in [(false, 503), (true, 200)] {
+        let receiver = Webhooks::new()
+            .secret_key(testing::SECRET_KEY)
+            .trusted_roots(platform.trusted_roots())
+            .store(PanickingStore { claims })
+            .on(WebhookEventType::SubscriptionCreated, |_, _| async {
+                Ok(())
+            });
+        let delivery = platform
+            .webhook(WebhookEventType::SubscriptionCreated, json!({}))
+            .sign();
+        let response = receiver
+            .handle(&delivery.headers, Bytes::from(delivery.body))
+            .await;
+        assert_eq!(response.status.as_u16(), status);
+    }
+}
+
 #[tokio::test]
 async fn a_webhook_store_stops_a_delivery_running_twice() {
-    let secret = "fswh_c3RvcmUtc3RvcmUtc3RvcmUtc3RvcmUtc3RvcmUtMzI=";
+    let platform = Platform::new();
     let store = Arc::new(LeaseStore::default());
     let handled = Arc::new(AtomicUsize::new(0));
     let ok = Arc::clone(&handled);
     let receiver = Webhooks::new()
-        .secret(secret)
+        .secret_key(testing::SECRET_KEY)
+        .trusted_roots(platform.trusted_roots())
         .store(SharedLease(Arc::clone(&store)))
         .on(WebhookEventType::SubscriptionCreated, move |_, _| {
             ok.fetch_add(1, Ordering::SeqCst);
@@ -2730,10 +2783,7 @@ async fn a_webhook_store_stops_a_delivery_running_twice() {
             Err("nope".into())
         });
     let send = |event: WebhookEventType| {
-        let delivery = testing::webhook(event, json!({}))
-            .secret(secret)
-            .id("evt_1")
-            .sign();
+        let delivery = platform.webhook(event, json!({})).id("evt_1").sign();
         let receiver = receiver.clone();
         async move {
             let response = receiver
@@ -2797,93 +2847,63 @@ async fn a_webhook_store_stops_a_delivery_running_twice() {
 }
 
 #[tokio::test]
-async fn a_standalone_receiver_accepts_either_secret_during_a_rotation() {
-    let current = "fswh_Y3VycmVudC1jdXJyZW50LWN1cnJlbnQtY3VycmVudC0zMg==";
-    let previous = "fswh_cHJldmlvdXMtcHJldmlvdXMtcHJldmlvdXMtcHJldi0zMmI=";
-    let delivery = testing::webhook(
-        WebhookEventType::CustomerCreated,
-        json!({ "customerId": "c", "createdAt": "now" }),
-    )
-    .secret(current)
-    .secret(previous)
-    .sign();
-    for accepted in [current, previous] {
-        let verified =
-            verify_webhook(&delivery.headers, delivery.body.as_bytes(), &[accepted]).unwrap();
-        assert_eq!(verified.id, delivery.id);
-    }
-    let as_standard = current.replacen("fswh_", "whsec_", 1);
-    assert!(verify_webhook(&delivery.headers, delivery.body.as_bytes(), &[as_standard]).is_ok());
+async fn a_receiver_with_no_client_checks_deliveries_for_its_own_secret_key() {
+    let platform = Platform::new();
+    let roots = platform.trusted_roots();
+    let delivery = platform
+        .webhook(
+            WebhookEventType::CustomerCreated,
+            json!({ "customerId": "c", "createdAt": "now" }),
+        )
+        .sign();
+    let body = delivery.body.as_bytes();
+
+    let verified = verify_webhook(&delivery.headers, body, testing::SECRET_KEY, &roots).unwrap();
+    assert_eq!(verified.id, delivery.id);
+    let no_match = Err(WebhookVerifyError::NoMatchingSignature);
+    assert_eq!(
+        verify_webhook(&delivery.headers, body, OTHER_SECRET_KEY, &roots),
+        no_match
+    );
     assert_eq!(
         verify_webhook(
             &delivery.headers,
-            delivery.body.as_bytes(),
-            &["fswh_b3RoZXI=", ""]
+            body,
+            testing::SECRET_KEY,
+            PINNED_PLATFORM_ROOTS
         ),
-        Err(WebhookVerifyError::NoMatchingSignature)
+        no_match
     );
     assert_eq!(
-        verify_webhook(&delivery.headers, delivery.body.as_bytes(), &[] as &[&str]),
-        Err(WebhookVerifyError::NoMatchingSignature)
+        verify_webhook(&delivery.headers, body, testing::SECRET_KEY, &[]),
+        no_match
     );
     assert_eq!(
-        verify_webhook(&HeaderMap::new(), b"{}", &[current]),
+        verify_webhook(&HeaderMap::new(), b"{}", testing::SECRET_KEY, &roots),
         Err(WebhookVerifyError::MissingHeaders)
     );
 
-    let unconfigured = Webhooks::new();
-    let response = unconfigured
-        .handle(&delivery.headers, Bytes::from(delivery.body.clone()))
-        .await;
-    assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
-
-    let platform = Platform::new();
-    let explicit = platform
-        .client_builder()
-        .webhooks(Webhooks::new().secret(previous))
-        .build()
-        .unwrap();
-    assert_eq!(deliver(&explicit, &delivery).await.1["kind"], "ignored");
+    let answer = |receiver: Webhooks| {
+        let handled = receiver.handle(&delivery.headers, Bytes::from(delivery.body.clone()));
+        async move {
+            let response = handled.await;
+            let body: Value = serde_json::from_str(&response.body).unwrap();
+            (response.status.as_u16(), body)
+        }
+    };
+    let receiver = || Webhooks::new().trusted_roots(roots.clone());
+    let (status, body) = answer(receiver().secret_key(testing::SECRET_KEY)).await;
+    assert_eq!((status, body["kind"].as_str()), (200, Some("ignored")));
     assert_eq!(
-        platform.calls(),
-        [BOOTSTRAP],
-        "secrets set in code are not fetched"
+        answer(receiver().secret_key(OTHER_SECRET_KEY)).await,
+        (401, json!({ "error": "no_matching_signature" }))
     );
-    let foreign = testing::webhook(
-        WebhookEventType::CustomerCreated,
-        json!({ "customerId": "c", "createdAt": "now" }),
-    )
-    .secret(previous)
-    .business_id("biz_other")
-    .sign();
-    assert_eq!(
-        deliver(&explicit, &foreign).await,
-        (401, json!({ "error": "business_mismatch" }))
-    );
-    let unsigned = testing::webhook(WebhookEventType::CustomerCreated, json!({}))
-        .secret("fswh_b3RoZXI=")
-        .sign();
-    assert_eq!(deliver(&explicit, &unsigned).await.0, 401);
-    assert_eq!(platform.calls(), [BOOTSTRAP]);
-    assert!(platform
-        .client_builder()
-        .webhooks(Webhooks::new().secret("fswh_"))
-        .build()
-        .is_err());
-}
-
-#[test]
-fn the_standard_webhooks_signature_matches_a_known_vector() {
-    // HMAC-SHA256("msg_1.1700000000.{}") under the key bytes 0x01 0x02 0x03.
-    let header = webhooks::signature_header(&["fswh_AQID"], "msg_1", 1_700_000_000, b"{}");
-    assert_eq!(
-        header,
-        format!(
-            "v1,{}",
-            wire::hmac_standard_base64(&[1, 2, 3], b"msg_1.1700000000.{}")
-        )
-    );
-    assert!(header.starts_with("v1,") && header.len() == 3 + 44);
+    for unconfigured in [receiver(), receiver().secret_key("not a key")] {
+        assert_eq!(
+            answer(unconfigured).await,
+            (503, json!({ "error": "webhook_secret_missing" }))
+        );
+    }
 }
 
 #[test]
@@ -2895,91 +2915,11 @@ fn the_crate_version_matches_the_release_file() {
 
 mod vectors {
     use super::*;
-    use crate::wire::{canonical_string, verify, Jwk, SigningInput};
 
-    const SIGNING: &str = include_str!("../tests/data/signing-vectors.json");
     const PERMISSIONS: &str = include_str!("../tests/data/permission-vectors.json");
 
     fn text<'a>(value: &'a Value, key: &str) -> &'a str {
         value[key].as_str().unwrap_or_default()
-    }
-
-    #[test]
-    fn every_signing_vector_is_reproduced_byte_for_byte() {
-        let file: Value = serde_json::from_str(SIGNING).unwrap();
-        let public: Jwk = serde_json::from_value(file["key"]["publicJwk"].clone()).unwrap();
-        let seed: [u8; 32] = wire::decode_base64url(text(&file["key"]["privateJwk"], "d"))
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let vectors = file["vectors"].as_array().unwrap();
-        assert!(vectors.len() >= 5, "the vector file is truncated");
-        for vector in vectors {
-            let name = text(vector, "name");
-            let input = &vector["input"];
-            let body_hash = match (
-                vector["streamingExempt"].as_bool(),
-                vector["bodyUtf8"].as_str(),
-            ) {
-                (Some(true), _) => wire::STREAMING_BODY_HASH.to_owned(),
-                (_, Some(body)) if !body.is_empty() => wire::sha256_hex(body.as_bytes()),
-                _ => wire::EMPTY_BODY_SHA256.to_owned(),
-            };
-            assert_eq!(body_hash, text(input, "bodyHash"), "{name}: body hash");
-            let context = vector["contextTokenUtf8"].as_str().unwrap_or_default();
-            assert_eq!(
-                wire::sha256_hex(context.as_bytes()),
-                text(input, "contextHash"),
-                "{name}"
-            );
-
-            let canonical = canonical_string(&SigningInput {
-                method: text(input, "method"),
-                path: text(input, "path"),
-                query: text(input, "query"),
-                body_hash: &body_hash,
-                request_id: text(input, "requestId"),
-                timestamp: input["timestamp"].as_i64().unwrap(),
-                business_id: text(input, "businessId"),
-                backend_id: text(input, "backendId"),
-                route_id: text(input, "routeId"),
-                policy_version: text(input, "policyVersion"),
-                context_hash: text(input, "contextHash"),
-                environment_id: text(input, "environmentId"),
-            });
-            assert_eq!(canonical, text(vector, "expectedCanonicalString"), "{name}");
-            let expected = text(vector, "expectedSignatureB64Url");
-            assert!(
-                matches!(verify(&canonical, expected, &public), Ok(true)),
-                "{name}"
-            );
-            assert_eq!(wire::sign(&canonical, &seed), expected, "{name}: signature");
-            let altered = format!("{canonical} ");
-            assert!(
-                matches!(verify(&altered, expected, &public), Ok(false)),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn verify_refuses_malformed_input() {
-        let file: Value = serde_json::from_str(SIGNING).unwrap();
-        let vector = &file["vectors"][0];
-        let canonical = text(vector, "expectedCanonicalString");
-        let signature = text(vector, "expectedSignatureB64Url");
-        let key: Jwk = serde_json::from_value(file["key"]["publicJwk"].clone()).unwrap();
-
-        assert!(verify(canonical, "not base64!", &key).is_err());
-        assert!(matches!(verify(canonical, "AAAA", &key), Ok(false)));
-        let bad = Jwk::new;
-        for key in [
-            bad("RSA", "Ed25519", &key.x),
-            bad("OKP", "P-256", &key.x),
-            bad("OKP", "Ed25519", "AAAA"),
-        ] {
-            assert!(verify(canonical, signature, &key).is_err());
-        }
     }
 
     #[test]
@@ -3101,7 +3041,7 @@ impl HttpClient for GatedUsage {
         request: http::Request<Bytes>,
     ) -> BoxFuture<'_, Result<http::Response<Bytes>, BoxError>> {
         Box::pin(async move {
-            if request.uri().path() == "/v1/metering/events" {
+            if request.uri().path() == "/_fs/usage/reports" {
                 self.started.notify_one();
                 self.release.notified().await;
                 if self.fail {
@@ -3370,4 +3310,1633 @@ async fn panicking_warning_preserves_stream_finish_submission() {
     assert_eq!(warnings.load(Ordering::SeqCst), 1);
     assert_eq!(platform.reports().len(), 1);
     assert_eq!(platform.reports()[0].usage["calls"]["calls"], 1);
+}
+
+/// Passes every call on to the test platform, and keeps what was sent.
+struct Recorder {
+    platform: Platform,
+    sent: Mutex<Vec<(String, Value)>>,
+}
+
+impl Recorder {
+    fn new(platform: &Platform) -> Arc<Self> {
+        Arc::new(Self {
+            platform: platform.clone(),
+            sent: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The bodies sent to an address, oldest first.
+    fn bodies(&self, url: &str) -> Vec<Value> {
+        lock(&self.sent)
+            .iter()
+            .filter(|(sent_to, _)| sent_to == url)
+            .map(|(_, body)| body.clone())
+            .collect()
+    }
+}
+
+impl HttpClient for Recorder {
+    fn send(
+        &self,
+        request: http::Request<Bytes>,
+    ) -> BoxFuture<'_, Result<http::Response<Bytes>, BoxError>> {
+        let body = serde_json::from_slice(request.body()).unwrap_or_default();
+        lock(&self.sent).push((request.uri().to_string(), body));
+        self.platform.send(request)
+    }
+}
+
+const BOOTSTRAP_URL: &str = "http://platform.test/v1/runtime/bootstrap";
+const HEALTH_URL: &str = "http://platform.test/v1/runtime/health";
+const DRIFT_URL: &str = "http://platform.test/v1/runtime/drift";
+
+/// Requests refused for their signature, and the deployment they are for.
+mod signatures {
+    use super::*;
+    use crate::request::Extracted;
+    use crate::signing::issue::Certificate;
+    use crate::signing::{unix_seconds, Purpose};
+
+    fn certified(platform: &Platform, change: impl FnOnce(&mut Certificate<'_>)) -> HeaderValue {
+        let mut certificate = platform
+            .signer()
+            .certificate(Purpose::Request, unix_seconds(SystemTime::now()));
+        change(&mut certificate);
+        HeaderValue::from_str(&certificate.header().unwrap()).unwrap()
+    }
+
+    type Refusal = (
+        &'static str,
+        HeaderMap,
+        ErrorCode,
+        Option<SignatureRefusalReason>,
+    );
+
+    const TARGET: &str = "/v1/widgets";
+    const BODY: &[u8] = b"{}";
+
+    fn good(platform: &Platform) -> testing::SignedRequest {
+        member(platform, Method::POST, TARGET).body(BODY)
+    }
+
+    fn with(platform: &Platform, name: &'static str, value: HeaderValue) -> HeaderMap {
+        let mut headers = good(platform).sign();
+        headers.insert(name, value);
+        headers
+    }
+
+    /// Checks each refusal as a caller of the public client sees it: the
+    /// code, the status, the reason and the answer's body.
+    async fn assert_refused(platform: &Platform, cases: Vec<Refusal>) {
+        let fs = platform.client();
+        for (why, headers, code, reason) in cases {
+            let error = check(&fs, &headers, Method::POST, TARGET, BODY)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.code(), error.status().as_u16(), error.reason()),
+                (code, 401, reason),
+                "{why}"
+            );
+            let expected = match reason {
+                Some(reason) => json!({ "error": code.as_str(), "reason": reason.as_str() }),
+                None => json!({ "error": code.as_str() }),
+            };
+            let body: Value = serde_json::from_str(&error.body()).unwrap();
+            assert_eq!(body, expected, "{why}");
+        }
+        assert_eq!(platform.calls(), [BOOTSTRAP]);
+        let served = good(platform).sign();
+        check(&fs, &served, Method::POST, TARGET, BODY)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn every_certificate_refusal_answers_with_its_code_and_reason() {
+        use SignatureRefusalReason::{CertificateExpired, CertificateInvalid, UnknownPlatformRoot};
+        let platform = Platform::new();
+        let certificate = |value| with(&platform, "x-fs-certificate", value);
+        let changed = |change: fn(&mut Certificate<'_>)| certificate(certified(&platform, change));
+        let genuine = good(&platform).sign()["x-fs-certificate"].clone();
+        let (text, _) = genuine.to_str().unwrap().split_once('.').unwrap();
+        let resigned = format!("{text}.{}", "A".repeat(86));
+        let bad = ErrorCode::BadSignature;
+        let expired = ErrorCode::ExpiredSignature;
+        let cases = vec![
+            (
+                "an unreadable certificate",
+                certificate(HeaderValue::from_static("x")),
+                bad,
+                Some(CertificateInvalid),
+            ),
+            (
+                "a certificate no root signed",
+                certificate(HeaderValue::from_str(&resigned).unwrap()),
+                bad,
+                Some(CertificateInvalid),
+            ),
+            (
+                "a certificate from another root of the same name",
+                good(&Platform::new()).sign(),
+                bad,
+                Some(CertificateInvalid),
+            ),
+            (
+                "a certificate for webhooks",
+                changed(|c| c.purpose = Purpose::Webhook),
+                bad,
+                Some(CertificateInvalid),
+            ),
+            (
+                "a root this client does not know",
+                changed(|c| c.root_kid = "another-root"),
+                bad,
+                Some(UnknownPlatformRoot),
+            ),
+            (
+                "a certificate that ended",
+                changed(|c| {
+                    c.not_before -= 7200;
+                    c.not_after -= 7200;
+                }),
+                expired,
+                Some(CertificateExpired),
+            ),
+            (
+                "a certificate that has not started",
+                changed(|c| c.not_before += 120),
+                expired,
+                Some(CertificateExpired),
+            ),
+            (
+                "a certificate valid for too long",
+                changed(|c| c.not_after = c.not_before + 7 * 24 * 60 * 60 + 1),
+                expired,
+                Some(CertificateExpired),
+            ),
+            (
+                "a signature by a key the certificate does not name",
+                changed(|c| c.seed = &[7; 32]),
+                bad,
+                None,
+            ),
+            (
+                "a certificate naming its key otherwise",
+                changed(|c| c.kid = "another-key"),
+                bad,
+                None,
+            ),
+        ];
+        assert_refused(&platform, cases).await;
+    }
+
+    #[tokio::test]
+    async fn every_signature_refusal_answers_with_its_code_and_reason() {
+        let platform = Platform::new();
+        let old = SystemTime::now() - Duration::from_secs(90);
+        let cases = vec![
+            (
+                "unsigned",
+                HeaderMap::new(),
+                ErrorCode::MissingSignature,
+                None,
+            ),
+            (
+                "no key ids",
+                {
+                    let mut headers = good(&platform).sign();
+                    headers.remove("x-fs-key-ids");
+                    headers
+                },
+                ErrorCode::MalformedSignature,
+                None,
+            ),
+            (
+                "an unreadable signature",
+                with(
+                    &platform,
+                    "x-fs-signature-v2",
+                    HeaderValue::from_static("x"),
+                ),
+                ErrorCode::BadSignature,
+                None,
+            ),
+            (
+                "an old signature",
+                good(&platform).at(old).sign(),
+                ErrorCode::ExpiredSignature,
+                None,
+            ),
+            (
+                "another body",
+                good(&platform).signed_body(b"[]").sign(),
+                ErrorCode::BodyHashMismatch,
+                None,
+            ),
+            (
+                "another secret key",
+                good(&platform).secret_key(OTHER_SECRET_KEY).sign(),
+                ErrorCode::UnknownKeyId,
+                Some(SignatureRefusalReason::KeyNotAuthorized),
+            ),
+        ];
+        assert_refused(&platform, cases).await;
+    }
+
+    #[tokio::test]
+    async fn header_values_that_are_not_text_are_refused() {
+        let platform = with_two_previews();
+        let fs = platform.client();
+        let signed = || {
+            platform
+                .request(Method::GET, "/")
+                .environment("env_a")
+                .member("org_1", "mem_1", &[])
+                .sign()
+        };
+        let names: Vec<_> = signed().keys().cloned().collect();
+        assert!(names.len() >= 14);
+        for name in names {
+            let mut headers = signed();
+            headers.insert(&name, HeaderValue::from_bytes(b"\xff\xfe").unwrap());
+            let result = check(&fs, &headers, Method::GET, "/", b"").await;
+            assert_eq!(refusal(result).1, 401, "{name}");
+        }
+    }
+
+    /// Answers the configuration load for one shared vector.
+    struct Configured(Value);
+
+    impl HttpClient for Configured {
+        fn send(
+            &self,
+            _request: http::Request<Bytes>,
+        ) -> BoxFuture<'_, Result<http::Response<Bytes>, BoxError>> {
+            let body = Bytes::from(self.0.to_string());
+            Box::pin(async move { Ok(http::Response::new(body)) })
+        }
+    }
+
+    fn text(value: &Value) -> String {
+        value.as_str().unwrap().to_owned()
+    }
+
+    fn configuration(vector: &Value) -> Value {
+        let configured = &vector["configured"];
+        let signed = &vector["signed"];
+        let environment = &configured["environmentId"];
+        let business = match configured["businessId"].is_null() {
+            true => &signed["businessId"],
+            false => &configured["businessId"],
+        };
+        json!({
+            "business": { "id": business },
+            "backend": { "id": configured["backendId"] },
+            "environments": [{
+                "id": environment, "slug": "one", "name": "One", "kind": "preview", "branch": "one",
+            }],
+            "environment": {
+                "id": environment,
+                "epoch": signed["environmentEpoch"],
+                "scope": "all",
+                "accepts": { "production": false, "nonProduction": [environment] },
+            },
+            "routes": [{ "id": signed["routeId"] }],
+            "policyVersion": signed["policyVersion"],
+            "lock": { "surfaceHash": "sha256:x", "lockVersion": 1 },
+        })
+    }
+
+    /// The whole check, for every shared vector. The vectors give body hashes
+    /// and no bodies, so this enters just below the public client.
+    #[tokio::test]
+    async fn every_shared_request_vector_gets_its_verdict() {
+        let file: Value =
+            serde_json::from_str(include_str!("../tests/data/request-signing-v2.json")).unwrap();
+        let roots: Vec<_> = file["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|root| PlatformRoot::new(text(&root["kid"]), text(&root["publicKey"])))
+            .collect();
+        let vectors = file["requests"].as_array().unwrap();
+        assert_eq!(vectors.len(), 21);
+        for vector in vectors {
+            let name = text(&vector["name"]);
+            let signed = &vector["signed"];
+            let secret = file["secrets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|secret| secret["keyId"] == vector["ownKeyId"])
+                .unwrap();
+            let mut builder = Client::builder()
+                .secret_key(text(&secret["secret"]))
+                .http_client(Configured(configuration(vector)))
+                .trusted_roots(roots.clone())
+                .on_warning(|_| {});
+            let now = SystemTime::UNIX_EPOCH + Duration::from_secs(vector["now"].as_u64().unwrap());
+            builder.clock = Some(Arc::new(move || now));
+            let fs = builder.build().unwrap();
+            let config = fs.shared.config.current().await.unwrap();
+            let key_ids: Vec<String> = serde_json::from_value(signed["keyIds"].clone()).unwrap();
+            let mut sorted = key_ids;
+            sorted.sort_unstable();
+            let request = Extracted {
+                method: text(&signed["method"]),
+                path: text(&signed["path"]),
+                raw_query: text(&signed["query"]),
+                signature: text(&vector["signature"]),
+                certificate: text(&vector["certificate"]),
+                key_ids: sorted.join(","),
+                environment_epoch: signed["environmentEpoch"].to_string(),
+                report_url: text(&signed["reportUrl"]),
+                request_id: text(&signed["requestId"]),
+                timestamp: signed["timestamp"].to_string(),
+                business_id: text(&signed["businessId"]),
+                backend_id: text(&signed["backendId"]),
+                environment: Some(text(&signed["environmentId"])),
+                route_id: text(&signed["routeId"]),
+                policy_version: Some(text(&signed["policyVersion"])),
+                signed_body_hash: text(&signed["bodyHash"]),
+                context: String::new(),
+                body_hash: Ok(text(&vector["recomputedBodyHash"])),
+                response: None,
+                proven: false,
+            };
+            let expected = match text(&vector["expected"]).as_str() {
+                "ok" => None,
+                "certificate_invalid" => Some((
+                    ErrorCode::BadSignature,
+                    Some(SignatureRefusalReason::CertificateInvalid),
+                )),
+                "unknown_platform_root" => Some((
+                    ErrorCode::BadSignature,
+                    Some(SignatureRefusalReason::UnknownPlatformRoot),
+                )),
+                "certificate_expired" => Some((
+                    ErrorCode::ExpiredSignature,
+                    Some(SignatureRefusalReason::CertificateExpired),
+                )),
+                "key_not_authorized" => Some((
+                    ErrorCode::UnknownKeyId,
+                    Some(SignatureRefusalReason::KeyNotAuthorized),
+                )),
+                "bad_signature" => Some((ErrorCode::BadSignature, None)),
+                "expired_signature" => Some((ErrorCode::ExpiredSignature, None)),
+                "body_hash_mismatch" => Some((ErrorCode::BodyHashMismatch, None)),
+                "business_mismatch" | "backend_mismatch" => Some((ErrorCode::RouteMismatch, None)),
+                "environment_mismatch" => Some((ErrorCode::EnvironmentMismatch, None)),
+                other => panic!("{name}: unknown verdict {other}"),
+            };
+            let result = verify::verify(&fs.shared, &config, request).await;
+            let refused = result.err().map(|error| (error.code(), error.reason()));
+            assert_eq!(refused, expected, "{name}");
+        }
+    }
+
+    fn targeted(platform: &Platform, environment: EnvironmentSelector) -> ClientBuilder {
+        platform
+            .client_builder()
+            .backend("api")
+            .environment(environment)
+    }
+
+    #[tokio::test]
+    async fn a_client_bound_to_one_deployment_refuses_every_other() {
+        let platform = with_two_previews();
+        let recorder = Recorder::new(&platform);
+        let fs = targeted(&platform, EnvironmentSelector::production())
+            .http_client(Arc::clone(&recorder))
+            .build()
+            .unwrap();
+        fs.ready().await.unwrap();
+        assert_eq!(
+            recorder.bodies(BOOTSTRAP_URL)[0]["target"],
+            json!({ "backend": "api", "environment": "production" })
+        );
+
+        request_for(&platform, &fs, None).await.unwrap();
+        let verify = |request: testing::SignedRequest| {
+            let headers = request.sign();
+            let fs = fs.clone();
+            async move { check(&fs, &headers, Method::GET, "/", b"").await }
+        };
+        let signed = || member(&platform, Method::GET, "/");
+        assert_eq!(
+            refusal(verify(signed().backend("be_other")).await).0,
+            ErrorCode::RouteMismatch
+        );
+        assert_eq!(
+            refusal(verify(signed().environment_epoch(2)).await).0,
+            ErrorCode::EnvironmentMismatch
+        );
+        for preview in ["env_a", "env_gone"] {
+            let refused = request_for(&platform, &fs, Some(preview)).await;
+            assert_eq!(refusal(refused).0, ErrorCode::EnvironmentMismatch);
+        }
+        let preview = Some(("env_a", "pr-1", "feature/a"));
+        assert_eq!(
+            webhook_for(&platform, &fs, preview).await,
+            (401, json!({ "error": "environment_mismatch" }))
+        );
+        assert_eq!(webhook_for(&platform, &fs, None).await.0, 200);
+        assert_eq!(calls(&platform, BOOTSTRAP), 1, "a refusal asked again");
+
+        let recorder = Recorder::new(&platform);
+        let fs = targeted(&platform, EnvironmentSelector::preview("pr-1"))
+            .http_client(Arc::clone(&recorder))
+            .build()
+            .unwrap();
+        let verified = request_for(&platform, &fs, Some("env_a")).await.unwrap();
+        assert_eq!(verified.environment().slug, "pr-1");
+        assert_eq!(verified.environment_epoch(), 1);
+        assert_eq!(
+            recorder.bodies(BOOTSTRAP_URL)[0]["target"],
+            json!({ "backend": "api", "environment": "pr-1" })
+        );
+        let refused = request_for(&platform, &fs, None).await;
+        assert_eq!(refusal(refused).0, ErrorCode::EnvironmentMismatch);
+
+        let gone = targeted(&platform, EnvironmentSelector::preview("pr-gone"))
+            .build()
+            .unwrap();
+        assert_eq!(
+            gone.ready().await.unwrap_err().code(),
+            ErrorCode::EnvironmentUnknown
+        );
+    }
+
+    #[tokio::test]
+    async fn a_preview_is_selected_by_its_name_slug_or_id() {
+        // A real slug is random, so it is never the name a builder knows.
+        let platform = Platform::new();
+        platform.add_preview("env_1", "7f3k9x-pr-42-acme", Some("feature/search"));
+        platform.add_preview("env_2", "2b8d1c-pr-43-acme", None);
+        platform.update_config(|config| config["environments"][1]["name"] = json!("pr-42"));
+        for name in ["pr-42", "7f3k9x-pr-42-acme", "env_1"] {
+            let selector = EnvironmentSelector::preview(name);
+            for builder in [
+                targeted(&platform, selector.clone()),
+                platform.client_builder().environment(selector),
+            ] {
+                let fs = builder.build().unwrap();
+                fs.ready().await.unwrap();
+                request_for(&platform, &fs, Some("env_1")).await.unwrap();
+                for other in [None, Some("env_2")] {
+                    let refused = request_for(&platform, &fs, other).await;
+                    assert_eq!(refusal(refused).0, ErrorCode::EnvironmentMismatch, "{name}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_that_fits_two_previews_selects_neither() {
+        // One preview's name is the other's slug.
+        let platform = with_two_previews();
+        platform.update_config(|config| config["environments"][1]["name"] = json!("pr-2"));
+        let mismatch = (401, json!({ "error": "environment_mismatch" }));
+        let select = |name| {
+            platform
+                .client_builder()
+                .environment(EnvironmentSelector::preview(name))
+                .build()
+                .unwrap()
+        };
+        let ambiguous = select("pr-2");
+        for id in ["env_a", "env_b"] {
+            let refused = request_for(&platform, &ambiguous, Some(id)).await;
+            assert_eq!(refusal(refused).0, ErrorCode::EnvironmentMismatch, "{id}");
+        }
+        let delivered = Some(("env_b", "pr-2", "feature/b"));
+        assert_eq!(
+            webhook_for(&platform, &ambiguous, delivered).await,
+            mismatch
+        );
+
+        // A name that fits only one still selects it.
+        let exact = select("env_b");
+        request_for(&platform, &exact, Some("env_b")).await.unwrap();
+        assert_eq!(webhook_for(&platform, &exact, delivered).await.0, 200);
+
+        // With a backend named, the platform resolved the name.
+        let targeted = targeted(&platform, EnvironmentSelector::preview("env_b"))
+            .build()
+            .unwrap();
+        request_for(&platform, &targeted, Some("env_b"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_preview_created_later_can_make_a_name_ambiguous() {
+        let platform = Platform::new();
+        platform.add_preview("env_a", "pr-1", None);
+        let fs = platform
+            .client_builder()
+            .environment(EnvironmentSelector::preview("pr-1"))
+            .build()
+            .unwrap();
+        request_for(&platform, &fs, Some("env_a")).await.unwrap();
+        platform.add_preview("env_b", "7f3k9x", None);
+        platform.update_config(|config| config["environments"][2]["name"] = json!("pr-1"));
+        let refused = request_for(&platform, &fs, Some("env_b")).await;
+        assert_eq!(refusal(refused).0, ErrorCode::EnvironmentMismatch);
+    }
+
+    #[tokio::test]
+    async fn a_client_with_no_target_asks_for_none() {
+        let platform = Platform::new();
+        let recorder = Recorder::new(&platform);
+        let fs = platform
+            .client_builder()
+            .environment(EnvironmentSelector::production())
+            .http_client(Arc::clone(&recorder))
+            .build()
+            .unwrap();
+        fs.ready().await.unwrap();
+        let sent = &recorder.bodies(BOOTSTRAP_URL)[0];
+        assert!(sent.get("target").is_none(), "{sent}");
+    }
+
+    #[test]
+    fn a_target_that_is_not_exact_is_refused_at_startup() {
+        let platform = Platform::new();
+        let refused = |builder: ClientBuilder| builder.build().unwrap_err().code();
+        for backend in ["", " api", "api ", "*", "all", "ALL"] {
+            let builder = targeted(&platform, EnvironmentSelector::production()).backend(backend);
+            assert_eq!(
+                refused(builder),
+                ErrorCode::InvalidConfiguration,
+                "{backend:?}"
+            );
+        }
+        for preview in ["", " pr-1", "*", "all", "production", "Non-Production"] {
+            for builder in [
+                targeted(&platform, EnvironmentSelector::preview(preview)),
+                platform
+                    .client_builder()
+                    .environment(EnvironmentSelector::preview(preview)),
+            ] {
+                assert_eq!(
+                    refused(builder),
+                    ErrorCode::InvalidConfiguration,
+                    "{preview:?}"
+                );
+            }
+        }
+        assert_eq!(
+            refused(platform.client_builder().backend("api")),
+            ErrorCode::InvalidConfiguration,
+            "a backend with no environment"
+        );
+        for roots in [
+            Vec::new(),
+            vec![PlatformRoot::new("root", "short")],
+            vec![PlatformRoot::new("", "A".repeat(43))],
+        ] {
+            assert_eq!(
+                refused(platform.client_builder().trusted_roots(roots)),
+                ErrorCode::InvalidConfiguration
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_cannot_turn_a_client_into_another_deployment() {
+        let changes: [fn(&mut Value); 4] = [
+            |config| config["business"]["id"] = json!("biz_other"),
+            |config| config["backend"]["id"] = json!("be_other"),
+            |config| config["environment"]["epoch"] = json!(2),
+            |config| {
+                config["environments"][0] = json!({
+                    "id": "env_x", "slug": "production", "name": "x", "kind": "preview", "branch": "x",
+                });
+            },
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let platform = Platform::new();
+            let clock = TestClock::new();
+            let mut builder = targeted(&platform, EnvironmentSelector::production());
+            builder.clock = Some(clock.clock());
+            let fs = builder.build().unwrap();
+            let signed = || member(&platform, Method::GET, "/").at(clock.now());
+            let verify = |request: testing::SignedRequest| {
+                let headers = request.sign();
+                let fs = fs.clone();
+                async move { check(&fs, &headers, Method::GET, "/", b"").await }
+            };
+            verify(signed()).await.unwrap();
+
+            let mut original = Value::Null;
+            platform.update_config(|config| {
+                original = config.clone();
+                change(config);
+            });
+            // An unknown route asks for the configuration again, and the
+            // answer is for another deployment.
+            let error = verify(signed().route("route_new")).await.unwrap_err();
+            assert_eq!(
+                error.code(),
+                ErrorCode::EnvironmentMismatch,
+                "change {index}"
+            );
+            assert!(
+                error.message().contains("restart the process"),
+                "change {index}: {error}"
+            );
+            assert_eq!(calls(&platform, BOOTSTRAP), 2);
+            // Nothing is served, though the good configuration is not due.
+            for hours in [0, 2] {
+                clock.advance(hours * 60 * 60);
+                assert_eq!(
+                    refusal(verify(signed()).await).0,
+                    ErrorCode::EnvironmentMismatch,
+                    "change {index}"
+                );
+            }
+            // The wrong answer was never stored, so the right one is accepted.
+            platform.update_config(|config| *config = original);
+            verify(signed()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn late_usage_goes_to_the_address_the_request_was_signed_with() {
+        const ELSEWHERE: &str = "https://edge.example.test/_fs/usage/reports";
+        let platform = Platform::new();
+        let recorder = Recorder::new(&platform);
+        let fs = platform
+            .client_builder()
+            .http_client(Arc::clone(&recorder))
+            .build()
+            .unwrap();
+        let headers = member(&platform, Method::GET, "/")
+            .report_url(ELSEWHERE)
+            .environment_epoch(7)
+            .sign();
+        let verified = check(&fs, &headers, Method::GET, "/", b"").await.unwrap();
+        assert_eq!(verified.report_url(), ELSEWHERE);
+        assert_eq!(verified.environment_epoch(), 7);
+        verified
+            .report(Usage::meter("calls").value("calls", 1))
+            .await
+            .unwrap();
+        let sent = recorder.bodies(ELSEWHERE);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["requestId"], verified.request_id());
+        assert_eq!(platform.reports().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_background_report_does_not_cancel_it() {
+        let platform = Platform::new();
+        platform.set_latency(Duration::from_millis(30));
+        let recorder = Recorder::new(&platform);
+        let fs = platform
+            .client_builder()
+            .http_client(Arc::clone(&recorder))
+            .build()
+            .unwrap();
+        const ADDRESS: &str = "https://edge.example.test/_fs/usage/background";
+        let usage = BackgroundUsage {
+            source: "job".to_owned(),
+            subscriber_id: "org_1".to_owned(),
+            report_url: ADDRESS.to_owned(),
+            event_id: "job-1".to_owned(),
+            occurred_at: SystemTime::now(),
+            usage: Usage::meter("tokens").value("tokens", 1),
+        };
+        let hung_up =
+            tokio::time::timeout(Duration::from_millis(5), fs.report_background_usage(usage)).await;
+        assert!(hung_up.is_err());
+        fs.shutdown().await;
+        assert_eq!(recorder.bodies(ADDRESS)[0]["eventId"], "job-1");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_logged_by_code_and_message_only() {
+        let platform = Platform::new();
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&warnings);
+        let fs = platform
+            .client_builder()
+            .on_warning(move |message| lock(&sink).push(message.to_owned()))
+            .build()
+            .unwrap();
+        let headers = member(&platform, Method::GET, "/")
+            .secret_key(OTHER_SECRET_KEY)
+            .sign();
+        let error = check(&fs, &headers, Method::GET, "/", b"")
+            .await
+            .unwrap_err();
+        integration::log_refusal(&fs, &error);
+        let logged = lock(&warnings).join("\n");
+        assert_eq!(
+            logged,
+            format!(
+                "[farthershore] request rejected (unknown_key_id): {}",
+                error.message()
+            )
+        );
+        for value in headers.values() {
+            let value = value.to_str().unwrap();
+            assert!(value.len() < 8 || !logged.contains(value), "{value}");
+        }
+    }
+}
+
+/// The served routes, compared with the declared ones.
+mod served_routes {
+    use super::*;
+
+    const WIDGETS: [(Method, &str); 2] = [
+        (Method::POST, "/v1/widgets"),
+        (Method::GET, "/v1/widgets/:id"),
+    ];
+
+    /// The hash of [`WIDGETS`], taken from what a client reports for them.
+    async fn surface_hash() -> String {
+        let platform = Platform::new();
+        let recorder = Recorder::new(&platform);
+        let fs = recorded(&platform, &recorder);
+        fs.ready_with_routes(WIDGETS).await.unwrap();
+        recorder.bodies(DRIFT_URL)[0]["reflectedSurfaceHash"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn recorded(platform: &Platform, recorder: &Arc<Recorder>) -> Client {
+        platform
+            .client_builder()
+            .http_client(Arc::clone(recorder))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_app_that_serves_what_is_declared_is_in_sync() {
+        let hash = surface_hash().await;
+        let platform = Platform::new();
+        platform.update_config(|config| config["lock"]["surfaceHash"] = json!(hash));
+        let recorder = Recorder::new(&platform);
+        let fs = recorded(&platform, &recorder);
+        let report = fs.ready_with_routes(WIDGETS).await.unwrap();
+        assert!(report.in_sync && !report.reported_drift);
+        assert_eq!(report.confirmed_route_ids, Vec::<String>::new());
+        assert_eq!(report.report_error, None);
+        assert_eq!(platform.calls(), [BOOTSTRAP, HEALTH]);
+        assert_eq!(recorder.bodies(HEALTH_URL)[0]["status"], "ready");
+        assert!(fs.is_ready());
+    }
+
+    #[tokio::test]
+    async fn a_difference_is_reported_and_pending_routes_are_confirmed() {
+        let platform = Platform::new();
+        platform.update_config(|config| {
+            config["routes"] = json!([
+                { "id": "r_1", "method": "post", "path": "/v1/widgets", "pending": true },
+                { "id": "r_2", "method": "GET", "path": "/v1/widgets/{id}" },
+                { "id": "r_3", "method": "GET", "path": "/v1/gone", "pending": true },
+            ]);
+            config["lock"]["lockVersion"] = json!(4);
+        });
+        let recorder = Recorder::new(&platform);
+        let fs = recorded(&platform, &recorder);
+        let report = fs.ready_with_routes(WIDGETS).await.unwrap();
+        assert!(!report.in_sync && report.reported_drift);
+        assert_eq!(report.confirmed_route_ids, ["r_1"]);
+        assert_eq!(report.report_error, None);
+        assert_eq!(platform.calls(), [BOOTSTRAP, HEALTH, DRIFT, HEALTH]);
+        assert_eq!(
+            recorder.bodies(HEALTH_URL)[0],
+            json!({ "backendId": "be_test", "lockVersion": 4, "servedRouteIds": ["r_1"] })
+        );
+        assert_eq!(
+            recorder.bodies(DRIFT_URL)[0],
+            json!({
+                "backendId": "be_test",
+                "lockVersion": 4,
+                "reflectedSurfaceHash": surface_hash().await,
+                "routes": [
+                    { "method": "POST", "path": "/v1/widgets" },
+                    { "method": "GET", "path": "/v1/widgets/{id}" },
+                ],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_report_the_platform_does_not_take_never_stops_startup() {
+        let platform = Platform::new();
+        platform.fail_next(DRIFT, 1, StatusCode::SERVICE_UNAVAILABLE);
+        let fs = platform.client();
+        let report = fs.ready_with_routes(WIDGETS).await.unwrap();
+        assert!(!report.in_sync && !report.reported_drift);
+        assert!(report.report_error.unwrap().contains("503"));
+        assert!(fs.is_ready());
+        assert_eq!(platform.calls(), [BOOTSTRAP, DRIFT, HEALTH]);
+
+        let unavailable = Platform::new();
+        unavailable.fail_next(BOOTSTRAP, 1, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(unavailable
+            .client()
+            .ready_with_routes(WIDGETS)
+            .await
+            .is_err());
+    }
+}
+
+/// Builder code that panics while a webhook is received.
+mod panicking_webhooks {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panicking_handler_releases_its_claim_and_is_retried() {
+        let platform = Platform::new();
+        let store = Arc::new(LeaseStore::default());
+        let boom = |_, _| async { panic!("the handler broke") };
+        let webhooks = Webhooks::new()
+            .store(SharedLease(Arc::clone(&store)))
+            .on(WebhookEventType::PaymentFailed, boom)
+            .on(WebhookEventType::PaymentSucceeded, |_, _| {
+                panic!("the handler broke before its future");
+                #[allow(unreachable_code)]
+                std::future::ready(Ok(()))
+            })
+            .on_unknown(boom);
+        let fs = platform
+            .client_builder()
+            .webhooks(webhooks)
+            .build()
+            .unwrap();
+        *lock(&store.next) = Some(WebhookClaim::Fresh {
+            token: "lease_1".into(),
+        });
+        for event in [
+            WebhookEventType::PaymentFailed,
+            WebhookEventType::PaymentSucceeded,
+        ] {
+            let delivery = platform.webhook(event, json!({})).id("evt_1").sign();
+            assert_eq!(
+                deliver(&fs, &delivery).await,
+                (500, json!({ "error": "handler_error", "id": "evt_1" }))
+            );
+        }
+        // An unknown event is always acknowledged.
+        let newer = platform
+            .webhook(WebhookEventType::PaymentFailed, json!({}))
+            .unknown_type("invoice.finalized")
+            .sign();
+        assert_eq!(deliver(&fs, &newer).await.0, 200);
+        let outcomes: Vec<_> = lock(&store.settled).iter().map(|entry| entry.2).collect();
+        assert_eq!(
+            outcomes,
+            [
+                WebhookSettlement::Release,
+                WebhookSettlement::Release,
+                WebhookSettlement::Processed
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panicking_observer_does_not_change_the_answer() {
+        let platform = Platform::new();
+        let store = Arc::new(LeaseStore::default());
+        *lock(&store.next) = Some(WebhookClaim::Processed);
+        let webhooks = Webhooks::new()
+            .store(SharedLease(Arc::clone(&store)))
+            .on_rejected(|_| panic!("the observer broke"))
+            .on_duplicate(|_, _| panic!("the observer broke"));
+        let fs = platform
+            .client_builder()
+            .webhooks(webhooks)
+            .build()
+            .unwrap();
+        let mut delivery = platform
+            .webhook(WebhookEventType::PaymentFailed, json!({}))
+            .sign();
+        let (status, body) = deliver(&fs, &delivery).await;
+        assert_eq!((status, body["kind"].as_str()), (200, Some("duplicate")));
+        delivery.body.push(' ');
+        assert_eq!(
+            deliver(&fs, &delivery).await,
+            (401, json!({ "error": "no_matching_signature" }))
+        );
+    }
+}
+
+/// A backend whose origin has a path: the gateway signs the path without it.
+mod base_path {
+    use super::*;
+
+    fn under(platform: &Platform, base: &str) -> Client {
+        platform.client_builder().base_path(base).build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_public_path_lacks_the_prefix() {
+        let platform = Platform::new();
+        for (base, path, want) in [
+            ("/api", "/api/v1/widgets", "/v1/widgets"),
+            ("/api", "/api/", "/"),
+            ("/api", "/api", "/"),
+            ("/api", "/v1/widgets", "/v1/widgets"),
+            ("/api", "/apiary/v1", "/apiary/v1"),
+            ("/api", "/api/api/v1", "/api/v1"),
+            ("/api", "/v1/api/x", "/v1/api/x"),
+            ("/compute/v1/api", "/compute/v1/api/v1/x", "/v1/x"),
+        ] {
+            assert_eq!(
+                under(&platform, base).public_path(path),
+                want,
+                "{path} under {base}"
+            );
+        }
+        assert_eq!(platform.client().public_path("/api/v1"), "/api/v1");
+    }
+
+    #[tokio::test]
+    async fn what_is_not_a_path_is_refused_at_creation() {
+        for base in [
+            "",
+            "/",
+            "api",
+            "/api/",
+            "//api",
+            "/a//b",
+            "/api?x",
+            "/api#x",
+            "/api ",
+            "/../api",
+            "/api/.",
+            "https://example.com/api",
+            "/café",
+            "/api\u{7f}",
+            "/a\u{0}b",
+        ] {
+            let error = Platform::new()
+                .client_builder()
+                .base_path(base)
+                .build()
+                .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidConfiguration, "{base:?}");
+        }
+        let _ = under(&Platform::new(), "/.internal/api");
+    }
+
+    #[tokio::test]
+    async fn a_request_verifies_and_reports_usage_for_the_public_path() {
+        let platform = Platform::new();
+        let fs = under(&platform, "/api");
+        for arrived in ["/api/v1/widgets", "/v1/widgets"] {
+            let headers = member(&platform, Method::POST, "/v1/widgets").sign();
+            let lane = ResponseLane::new();
+            let body = IncomingBody::Bytes(b"");
+            let context = check_with(
+                &fs,
+                &headers,
+                Method::POST,
+                arrived,
+                body,
+                Some(lane.clone()),
+            )
+            .await
+            .unwrap();
+            context
+                .report(Usage::meter("widgets").value("widgets", 1))
+                .await
+                .unwrap();
+            let sent = lane.close();
+            let (_, payload) = sent
+                .iter()
+                .find(|(name, _)| name == "x-fs-metering")
+                .unwrap();
+            let report: Value = serde_json::from_slice(payload.as_bytes()).unwrap();
+            assert_eq!(report["path"], "/v1/widgets");
+        }
+
+        let headers = member(&platform, Method::GET, "/v1/widgets").sign();
+        let unnamed = platform.client();
+        let refused = check(&unnamed, &headers, Method::GET, "/api/v1/widgets", b"").await;
+        assert_eq!(refusal(refused), (ErrorCode::BadSignature, 401));
+    }
+
+    #[tokio::test]
+    async fn a_name_outside_ascii_is_written_as_in_the_url() {
+        let platform = Platform::new();
+        let refused = platform.client_builder().base_path("/café").build();
+        let message = refused.unwrap_err().message().to_owned();
+        assert!(message.contains("percent-encoded"), "{message}");
+
+        let fs = under(&platform, "/caf%C3%A9");
+        let headers = member(&platform, Method::GET, "/v1/widgets").sign();
+        check(&fs, &headers, Method::GET, "/caf%C3%A9/v1/widgets", b"")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn routes_are_compared_without_it() {
+        let platform = Platform::new();
+        platform.update_config(|config| {
+            config["routes"] = json!([
+                { "id": "r_1", "method": "POST", "path": "/v1/widgets", "pending": true },
+            ]);
+        });
+        let report = under(&platform, "/api")
+            .ready_with_routes([(Method::POST, "/api/v1/widgets")])
+            .await
+            .unwrap();
+        assert_eq!(report.confirmed_route_ids, ["r_1"]);
+    }
+}
+
+/// A platform that stops answering properly while a client is running.
+mod outage {
+    use super::*;
+    use tokio::time::Instant;
+
+    const REFRESH_AFTER: u64 = 3600;
+    const SHORT_WAIT: Duration = Duration::from_secs(2);
+    const LONG_WAIT: Duration = Duration::from_secs(10);
+
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        Good,
+        Slow(Duration),
+        SlowStatus(Duration, StatusCode),
+        Hangs,
+        Unreachable,
+        ClientPanics,
+        Body(&'static str),
+        Status(StatusCode),
+    }
+
+    fn empty(status: StatusCode) -> http::Response<Bytes> {
+        let mut response = http::Response::new(Bytes::new());
+        *response.status_mut() = status;
+        response
+    }
+
+    /// The test platform, with its answer to a configuration load replaced.
+    struct Unreliable {
+        platform: Platform,
+        answer: Arc<Mutex<Answer>>,
+        loads: Arc<AtomicUsize>,
+    }
+
+    impl HttpClient for Unreliable {
+        fn send(
+            &self,
+            request: http::Request<Bytes>,
+        ) -> BoxFuture<'_, Result<http::Response<Bytes>, BoxError>> {
+            if *request.uri() != *BOOTSTRAP_URL {
+                return self.platform.send(request);
+            }
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            let answer = *lock(&self.answer);
+            Box::pin(async move {
+                match answer {
+                    Answer::Good => {}
+                    Answer::Slow(wait) => tokio::time::sleep(wait).await,
+                    Answer::Hangs => std::future::pending().await,
+                    Answer::Unreachable => return Err("connection refused".into()),
+                    Answer::ClientPanics => panic!("the HTTP client broke"),
+                    Answer::Body(body) => return Ok(http::Response::new(body.into())),
+                    Answer::Status(status) => return Ok(empty(status)),
+                    Answer::SlowStatus(wait, status) => {
+                        tokio::time::sleep(wait).await;
+                        return Ok(empty(status));
+                    }
+                }
+                self.platform.send(request).await
+            })
+        }
+    }
+
+    /// Tokio's time is paused in these tests, so a wait takes no real time
+    /// and is measured exactly.
+    struct Outage {
+        platform: Platform,
+        fs: Client,
+        clock: TestClock,
+        answer: Arc<Mutex<Answer>>,
+        loads: Arc<AtomicUsize>,
+    }
+
+    impl Outage {
+        /// A client whose configuration has not been loaded.
+        fn cold(answer: Answer) -> Self {
+            let platform = Platform::new();
+            platform.update_config(|config| config["refreshAfterSeconds"] = json!(REFRESH_AFTER));
+            let clock = TestClock::new();
+            let answer = Arc::new(Mutex::new(answer));
+            let loads = Arc::new(AtomicUsize::new(0));
+            let mut builder = platform.client_builder().http_client(Unreliable {
+                platform: platform.clone(),
+                answer: Arc::clone(&answer),
+                loads: Arc::clone(&loads),
+            });
+            builder.clock = Some(clock.clock());
+            Self {
+                platform,
+                fs: builder.build().unwrap(),
+                clock,
+                answer,
+                loads,
+            }
+        }
+
+        /// A client whose configuration is loaded and not due for a refresh.
+        async fn warm(answer: Answer) -> Self {
+            let outage = Self::cold(Answer::Good);
+            outage.request().await.unwrap();
+            *lock(&outage.answer) = answer;
+            outage
+        }
+
+        /// A client whose configuration is due for a refresh.
+        async fn due(answer: Answer) -> Self {
+            let outage = Self::warm(answer).await;
+            outage.pass(REFRESH_AFTER).await;
+            outage
+        }
+
+        async fn pass(&self, seconds: u64) {
+            self.clock.advance(seconds);
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        }
+
+        async fn send(&self, request: testing::SignedRequest) -> Result<Context, Error> {
+            let headers = request.at(self.clock.now()).sign();
+            check(&self.fs, &headers, Method::GET, "/", b"").await
+        }
+
+        async fn request(&self) -> Result<Context, Error> {
+            self.send(member(&self.platform, Method::GET, "/")).await
+        }
+
+        async fn unknown_route(&self, id: &str) -> Result<Context, Error> {
+            self.send(member(&self.platform, Method::GET, "/").route(id))
+                .await
+        }
+
+        async fn newer_policy(&self, version: &str) -> Result<Context, Error> {
+            self.send(member(&self.platform, Method::GET, "/").policy_version(version))
+                .await
+        }
+
+        fn loads(&self) -> usize {
+            self.loads.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_platform_costs_one_request_two_seconds() {
+        let outage = Outage::due(Answer::Hangs).await;
+        let start = Instant::now();
+        outage.request().await.unwrap();
+        assert_eq!((start.elapsed(), outage.loads()), (SHORT_WAIT, 2));
+
+        for wait in [0, 29] {
+            outage.pass(wait).await;
+            let start = Instant::now();
+            outage.request().await.unwrap();
+            assert_eq!((start.elapsed(), outage.loads()), (Duration::ZERO, 2));
+        }
+
+        outage.pass(1).await;
+        let start = Instant::now();
+        outage.request().await.unwrap();
+        assert_eq!((start.elapsed(), outage.loads()), (SHORT_WAIT, 3));
+
+        // Past the grace nothing is left to serve, so a load gets its full
+        // deadline again.
+        outage.pass(270).await;
+        let start = Instant::now();
+        let refused = outage.request().await;
+        assert_eq!(refusal(refused).0, ErrorCode::JwksUnavailable);
+        assert_eq!((start.elapsed(), outage.loads()), (LONG_WAIT, 4));
+
+        *lock(&outage.answer) = Answer::Good;
+        outage.request().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_load_gets_ten_seconds() {
+        let outage = Outage::cold(Answer::Hangs);
+        let start = Instant::now();
+        let refused = outage.request().await;
+        assert_eq!(refusal(refused).0, ErrorCode::JwksUnavailable);
+        assert_eq!(start.elapsed(), LONG_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_refresh_falls_back_whatever_the_failure() {
+        for answer in [
+            Answer::Unreachable,
+            Answer::ClientPanics,
+            Answer::Status(StatusCode::BAD_GATEWAY),
+            Answer::Status(StatusCode::NOT_FOUND),
+            Answer::Body("<html>maintenance</html>"),
+            Answer::Body(r#"{"business":{"id":"biz_"#),
+            Answer::Body("{}"),
+            Answer::Body(""),
+        ] {
+            let outage = Outage::due(answer).await;
+            for _ in 0..2 {
+                let served = outage.request().await;
+                assert!(served.is_ok(), "{answer:?}: {:?}", served.err());
+                assert_eq!(outage.loads(), 2, "{answer:?}");
+            }
+            outage.pass(301).await;
+            let refused = outage.request().await;
+            assert_eq!(
+                refusal(refused).0,
+                ErrorCode::JwksUnavailable,
+                "{answer:?} past the grace"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_key_never_falls_back() {
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            let outage = Outage::due(Answer::Status(status)).await;
+            for loads in [2, 3] {
+                let refused = outage.request().await;
+                assert_eq!(refusal(refused).0, ErrorCode::InvalidToken);
+                assert_eq!(outage.loads(), loads, "a decision is not paused");
+            }
+            *lock(&outage.answer) = Answer::Unreachable;
+            let refused = outage.request().await;
+            assert_eq!(
+                refusal(refused).0,
+                ErrorCode::JwksUnavailable,
+                "an outage does not undo the decision"
+            );
+            *lock(&outage.answer) = Answer::Good;
+            outage.request().await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_rejected_by_any_load_stops_everything_until_one_succeeds() {
+        let outage = Outage::warm(Answer::Status(StatusCode::UNAUTHORIZED)).await;
+        let forced = outage.unknown_route("route_new").await;
+        assert_eq!(refusal(forced).0, ErrorCode::InvalidToken);
+        // The configuration is still fresh, and no longer served.
+        assert_eq!(
+            refusal(outage.request().await).0,
+            ErrorCode::InvalidToken,
+            "after a forced load"
+        );
+        let delivery = outage
+            .platform
+            .webhook(WebhookEventType::SubscriptionCreated, json!({}))
+            .sign();
+        assert_eq!(
+            deliver(&outage.fs, &delivery).await,
+            (401, json!({ "error": "invalid_token" }))
+        );
+        *lock(&outage.answer) = Answer::Unreachable;
+        assert_eq!(
+            refusal(outage.request().await).0,
+            ErrorCode::JwksUnavailable
+        );
+
+        *lock(&outage.answer) = Answer::Good;
+        outage.request().await.unwrap();
+        let loads = outage.loads();
+        outage.request().await.unwrap();
+        assert_eq!(outage.loads(), loads, "served from the cache again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejection_that_comes_after_the_short_wait_still_counts() {
+        let late = Answer::SlowStatus(Duration::from_secs(5), StatusCode::FORBIDDEN);
+        let outage = Outage::due(late).await;
+        outage.request().await.unwrap();
+        *lock(&outage.answer) = Answer::Status(StatusCode::FORBIDDEN);
+        outage.pass(5).await;
+        // Inside the pause, which a decision ends.
+        assert_eq!(refusal(outage.request().await).0, ErrorCode::InvalidToken);
+        assert_eq!(outage.loads(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_policy_version_waits_two_seconds_and_is_served() {
+        let outage = Outage::warm(Answer::Hangs).await;
+        let start = Instant::now();
+        outage.newer_policy("pv_2").await.unwrap();
+        assert_eq!((start.elapsed(), outage.loads()), (SHORT_WAIT, 2));
+
+        // A due refresh that has just used up the wait is not followed by
+        // another one.
+        let outage = Outage::due(Answer::Hangs).await;
+        let start = Instant::now();
+        outage.newer_policy("pv_2").await.unwrap();
+        assert_eq!((start.elapsed(), outage.loads()), (SHORT_WAIT, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_ends_the_pause() {
+        let outage = Outage::due(Answer::Slow(Duration::from_secs(5))).await;
+        outage.request().await.unwrap();
+        outage.pass(5).await;
+        outage.newer_policy("pv_2").await.unwrap();
+        assert_eq!(outage.loads(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_policy_version_does_not_hide_a_decision() {
+        let outage = Outage::warm(Answer::Status(StatusCode::UNAUTHORIZED)).await;
+        let refused = outage.newer_policy("pv_2").await;
+        assert_eq!(refusal(refused).0, ErrorCode::InvalidToken);
+
+        let outage = Outage::warm(Answer::Good).await;
+        outage
+            .platform
+            .update_config(|config| config["backend"]["id"] = json!("be_other"));
+        for _ in 0..2 {
+            let refused = outage.newer_policy("pv_2").await;
+            assert_eq!(refusal(refused).0, ErrorCode::EnvironmentMismatch);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_route_that_joins_an_earlier_load_still_gets_ten_seconds() {
+        let outage = Outage::due(Answer::Hangs).await;
+        let due = outage.request();
+        let forced = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let start = Instant::now();
+            let refused = outage.fs.shared.config.refresh().await;
+            (start.elapsed(), refused.is_ok(), outage.loads())
+        };
+        let (served, forced) = tokio::join!(due, forced);
+        served.unwrap();
+        assert_eq!(forced, (LONG_WAIT, true, 3));
+
+        // The platform is back before the one it joined has given up.
+        let outage = Outage::due(Answer::Hangs).await;
+        outage.request().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        *lock(&outage.answer) = Answer::Good;
+        outage.platform.update_config(|config| {
+            let routes = config["routes"].as_array_mut().unwrap();
+            routes.push(json!({ "id": "route_new" }));
+        });
+        outage.unknown_route("route_new").await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_route_ignores_the_pause_and_waits_longer() {
+        let outage = Outage::due(Answer::Hangs).await;
+        outage.request().await.unwrap();
+        outage.pass(10).await;
+        assert_eq!(outage.loads(), 2);
+
+        let start = Instant::now();
+        let refused = outage.unknown_route("route_new").await;
+        assert_eq!(refusal(refused).0, ErrorCode::RouteUnknown);
+        assert_eq!((start.elapsed(), outage.loads()), (LONG_WAIT, 3));
+        // Its own limiter still holds.
+        let refused = outage.unknown_route("route_new").await;
+        assert_eq!(refusal(refused).0, ErrorCode::RouteUnknown);
+        assert_eq!(outage.loads(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_due_refresh_waits_two_seconds_for_a_load_another_request_forced() {
+        let outage = Outage::due(Answer::Hangs).await;
+        *lock(&outage.answer) = Answer::Good;
+        outage.request().await.unwrap();
+        *lock(&outage.answer) = Answer::Hangs;
+        let forced = outage.unknown_route("route_new");
+        let due = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            outage.clock.advance(REFRESH_AFTER);
+            let start = Instant::now();
+            outage.request().await.unwrap();
+            start.elapsed()
+        };
+        let (refused, waited) = tokio::join!(forced, due);
+        assert_eq!(refusal(refused).0, ErrorCode::RouteUnknown);
+        assert_eq!((waited, outage.loads()), (SHORT_WAIT, 3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_requests_share_the_one_failed_refresh() {
+        let outage = Outage::due(Answer::Hangs).await;
+        let start = Instant::now();
+        let (a, b, c) = tokio::join!(outage.request(), outage.request(), outage.request());
+        assert!(a.is_ok() && b.is_ok() && c.is_ok());
+        assert_eq!((start.elapsed(), outage.loads()), (SHORT_WAIT, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_that_leaves_still_starts_the_pause() {
+        let outage = Outage::due(Answer::Hangs).await;
+        let hung_up = tokio::time::timeout(Duration::from_millis(500), outage.request()).await;
+        assert!(hung_up.is_err());
+        outage.pass(2).await;
+        let start = Instant::now();
+        outage.request().await.unwrap();
+        assert_eq!((start.elapsed(), outage.loads()), (Duration::ZERO, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_slower_than_the_short_wait_is_still_used() {
+        let outage = Outage::due(Answer::Slow(Duration::from_secs(5))).await;
+        let start = Instant::now();
+        outage.request().await.unwrap();
+        assert_eq!(start.elapsed(), SHORT_WAIT);
+        outage.pass(5).await;
+        // Long past the grace of the first configuration.
+        *lock(&outage.answer) = Answer::Unreachable;
+        outage.pass(REFRESH_AFTER - 10).await;
+        outage.request().await.unwrap();
+        assert_eq!(outage.loads(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_webhook_is_received_during_an_outage() {
+        // The receiver checks a delivery's time on the system clock.
+        let outage = Outage::due(Answer::Hangs).await;
+        let delivery = outage
+            .platform
+            .webhook(WebhookEventType::SubscriptionCreated, json!({}))
+            .sign();
+        let start = Instant::now();
+        assert_eq!(deliver(&outage.fs, &delivery).await.0, 200);
+        assert_eq!(start.elapsed(), SHORT_WAIT);
+    }
+}
+
+/// A builder's own code failing on a webhook leaves a warning behind.
+mod webhook_failures {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        None,
+        Error,
+        Panic,
+    }
+
+    impl Fault {
+        fn act(self) -> Result<(), BoxError> {
+            match self {
+                Self::None => Ok(()),
+                Self::Error => Err("disk full".into()),
+                Self::Panic => panic!("disk full"),
+            }
+        }
+    }
+
+    struct FaultyStore {
+        claim: Fault,
+        settle: Fault,
+    }
+
+    impl WebhookStore for FaultyStore {
+        fn claim<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<WebhookClaim, BoxError>> {
+            Box::pin(async {
+                self.claim.act()?;
+                Ok(WebhookClaim::Fresh {
+                    token: "lease_1".into(),
+                })
+            })
+        }
+
+        fn settle<'a>(
+            &'a self,
+            _id: &'a str,
+            _token: &'a str,
+            _outcome: WebhookSettlement,
+        ) -> BoxFuture<'a, Result<(), BoxError>> {
+            Box::pin(async { self.settle.act() })
+        }
+    }
+
+    fn webhooks(claim: Fault, settle: Fault, handler: Fault) -> Webhooks {
+        Webhooks::new()
+            .store(FaultyStore { claim, settle })
+            .on(WebhookEventType::PaymentFailed, move |_, _| async move {
+                handler.act()
+            })
+            .on_unknown(move |_, _| async move { handler.act() })
+    }
+
+    fn warned(webhooks: Webhooks, platform: &Platform) -> (Client, Arc<Mutex<Vec<String>>>) {
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&warnings);
+        let fs = platform
+            .client_builder()
+            .webhooks(webhooks)
+            .on_warning(move |message| lock(&sink).push(message.to_owned()))
+            .build()
+            .unwrap();
+        (fs, warnings)
+    }
+
+    #[tokio::test]
+    async fn each_failure_is_logged_once_with_the_delivery_and_the_error() {
+        const NONE: Fault = Fault::None;
+        for fault in [Fault::Error, Fault::Panic] {
+            for (claim, settle, handler, status, step) in [
+                (fault, NONE, NONE, 503, "store claim"),
+                (NONE, fault, NONE, 200, "store settle"),
+                (NONE, NONE, fault, 500, "handler"),
+            ] {
+                let platform = Platform::new();
+                let (fs, warnings) = warned(webhooks(claim, settle, handler), &platform);
+                let delivery = platform
+                    .webhook(
+                        WebhookEventType::PaymentFailed,
+                        json!({ "reason": "body-text" }),
+                    )
+                    .id("evt_1")
+                    .sign();
+                assert_eq!(deliver(&fs, &delivery).await.0, status, "{step} {fault:?}");
+                let logged = lock(&warnings).clone();
+                assert_eq!(logged.len(), 1, "{step} {fault:?}: {logged:?}");
+                for part in [step, "evt_1", "payment.failed", "disk full"] {
+                    assert!(logged[0].contains(part), "{part}: {logged:?}");
+                }
+                assert!(!logged[0].contains(testing::SECRET_KEY));
+                assert!(!logged[0].contains("body-text"), "{logged:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_unknown_event_handler_is_logged_and_acknowledged() {
+        let platform = Platform::new();
+        let (fs, warnings) = warned(webhooks(Fault::None, Fault::None, Fault::Error), &platform);
+        let delivery = platform
+            .webhook(WebhookEventType::PaymentFailed, json!({}))
+            .unknown_type("invoice.finalized")
+            .sign();
+        assert_eq!(deliver(&fs, &delivery).await.0, 200);
+        let logged = lock(&warnings).join("\n");
+        assert!(logged.contains("invoice.finalized") && logged.contains("disk full"));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_logged_when_nothing_fails() {
+        let platform = Platform::new();
+        let (fs, warnings) = warned(webhooks(Fault::None, Fault::None, Fault::None), &platform);
+        let delivery = platform
+            .webhook(WebhookEventType::PaymentFailed, json!({}))
+            .sign();
+        assert_eq!(deliver(&fs, &delivery).await.0, 200);
+        assert_eq!(*lock(&warnings), Vec::<String>::new());
+    }
+
+    /// An error that cannot even be printed.
+    #[derive(Debug)]
+    struct Unprintable;
+
+    impl std::fmt::Display for Unprintable {
+        fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            panic!("no text")
+        }
+    }
+
+    impl std::error::Error for Unprintable {}
+
+    #[tokio::test]
+    async fn an_error_that_panics_when_printed_does_not_change_the_answer() {
+        let platform = Platform::new();
+        let store = Arc::new(LeaseStore::default());
+        *lock(&store.next) = Some(WebhookClaim::Fresh {
+            token: "lease_1".into(),
+        });
+        let (fs, warnings) = warned(
+            Webhooks::new()
+                .store(SharedLease(Arc::clone(&store)))
+                .on(WebhookEventType::PaymentFailed, |_, _| async {
+                    Err(Unprintable.into())
+                }),
+            &platform,
+        );
+        let delivery = platform
+            .webhook(WebhookEventType::PaymentFailed, json!({}))
+            .id("evt_1")
+            .sign();
+        assert_eq!(
+            deliver(&fs, &delivery).await,
+            (500, json!({ "error": "handler_error", "id": "evt_1" }))
+        );
+        assert_eq!(lock(&store.settled)[0].2, WebhookSettlement::Release);
+        assert_eq!(lock(&warnings).len(), 1);
+    }
 }

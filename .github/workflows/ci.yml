@@ -45,6 +45,18 @@ jobs:
           rustup toolchain install "$RUST" --profile minimal --component rustfmt --component clippy
           rustup default "$RUST"
           rustc --version
+      # The newest release of a dependency may need a newer Rust than this
+      # crate does, so take the newest ones that build on the oldest Rust.
+      # tokio 1.55 says it does and then needs parking_lot 0.13, which does
+      # not; README.md tells the same to a project on an older Rust.
+      - name: Choose dependencies the oldest Rust can build
+        if: matrix.rust == 'msrv'
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile
+          cargo update tokio --precise 1.54.0
       # Every framework integration is optional, so the crate must build and
       # pass its tests with none of them, with each alone, and with all.
       - name: Build each feature set
@@ -96,6 +108,27 @@ jobs:
         run: cargo doc --no-deps --all-features
       - name: Check the crate packages
         run: cargo package
+
+  # Types from other crates (http, axum, actix-web, reqwest) are part of this
+  # crate's public API, so a change to it, or to one of their versions, must
+  # come with the version bump README.md promises.
+  semver:
+    name: Compare the public API with the last release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The warnings policy above is for this crate's own code, not for the
+      # last release's, which the tool builds to compare with.
+      RUSTFLAGS: ""
+      RUSTDOCFLAGS: ""
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
+        with:
+          version: "0.52.0"
+          feature-group: all-features
 
   dependencies:
     name: Check dependencies for advisories and licences

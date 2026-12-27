@@ -20,7 +20,8 @@
 //!
 //! Each integration verifies every request before your handler runs, and
 //! there is no option to turn that off. A request that fails is answered
-//! with the error's status and the JSON body `{"error": "<code>"}`.
+//! with the error's status and the JSON body `{"error": "<code>"}`, and
+//! logged.
 //!
 //! Without a framework integration, call [`Client::verify_request`]
 //! yourself:
@@ -74,8 +75,9 @@
 //! # Runtime
 //!
 //! The SDK requires a Tokio runtime. It keeps no state that must survive a
-//! restart. Once its configuration and the gateway's public keys are cached,
-//! verifying a request makes no network call.
+//! restart. Once its configuration is cached, verifying a request makes no
+//! network call: the platform's root keys come with this crate
+//! ([`PINNED_PLATFORM_ROOTS`]).
 //!
 //! # Feature flags
 //!
@@ -87,6 +89,7 @@
 mod analytics_id;
 mod analytics_json;
 mod background_usage;
+mod base_path;
 mod claims;
 mod client;
 mod context;
@@ -104,7 +107,9 @@ mod platform;
 mod reporter_phase;
 mod request;
 mod request_analytics;
+mod routes;
 mod shared;
+mod signing;
 mod usage;
 mod usage_totals;
 mod verify;
@@ -112,6 +117,7 @@ mod vocabulary;
 mod warning;
 mod webhook_envelope;
 mod webhook_receiver;
+mod webhook_signature;
 mod webhook_types;
 pub mod webhooks;
 mod wire;
@@ -131,7 +137,7 @@ pub mod tower;
 
 pub use background_usage::{BackgroundUsage, BackgroundUsageResult, Balance};
 pub use claims::{Principal, SignedContext, Subject};
-pub use client::{Client, ClientBuilder, Health};
+pub use client::{Client, ClientBuilder, Health, SignatureProof};
 pub use context::{Caller, Context};
 #[doc(hidden)]
 pub use costs::{CostOptions, ProductCostError, ProductCostErrorCode, Quantities};
@@ -142,10 +148,12 @@ pub use nonce::{MemoryNonceStore, NonceStore};
 pub use permissions::{permission_satisfies, route_permission};
 pub use platform::{Environment, EnvironmentSelector};
 pub use request::{body_hash_exempt, Headers, IncomingBody, IncomingRequest, MAX_BODY_BYTES};
+pub use routes::RouteReport;
+pub use signing::{PlatformRoot, PINNED_PLATFORM_ROOTS};
 pub use usage::{BoxFuture, ReportError, ReportResult, ResponseLane, StreamMeter, Usage};
 pub use vocabulary::{
     BackgroundUsageStopReason, CredentialKind, EnvironmentKind, ErrorCode, MemberVia, ReplayMode,
-    SubjectKind, Transport, SECRET_KEY_ENV, WEBHOOK_PATH,
+    SignatureRefusalReason, SubjectKind, Transport, SECRET_KEY_ENV, WEBHOOK_PATH,
 };
 
 #[doc(hidden)]

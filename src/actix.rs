@@ -43,18 +43,17 @@ use actix_web::dev::{Payload, Service, ServiceRequest, ServiceResponse, Transfor
 use actix_web::http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
 use actix_web::http::StatusCode;
 use actix_web::{FromRequest, HttpMessage, HttpRequest, HttpResponse, ResponseError};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_core::Stream;
 use pin_project_lite::pin_project;
 
 use crate::integration::{
-    body_too_large, body_unreadable, is_platform_header, unverified, ResponseGuard,
+    body_too_large, body_unreadable, is_platform_header, log_refusal, method_unreadable,
+    unverified, BoundedBody, Progress, ResponseGuard, DRAIN_TIME, JSON_CONTENT_TYPE,
 };
 use crate::webhooks::WebhookResponse;
 use crate::{body_hash_exempt, Caller, Client, Context, Error, ReportError};
 use crate::{Headers, IncomingBody, IncomingRequest, ResponseLane, MAX_BODY_BYTES, WEBHOOK_PATH};
-
-const JSON: &str = "application/json; charset=utf-8";
 
 impl Headers for HeaderMap {
     fn get(&self, name: &str) -> Option<&str> {
@@ -139,9 +138,6 @@ impl<B: MessageBody> MessageBody for ResponseBody<B> {
     }
 }
 
-const DRAIN_BYTES: usize = 1024 * 1024;
-const DRAIN_TIME: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// Reads a payload up to `limit` bytes. `Ok(None)` means it is larger.
 ///
 /// The rest of an oversized payload is discarded, within bounds, before this
@@ -154,36 +150,30 @@ async fn read_bounded(
 ) -> Result<Option<Bytes>, actix_web::error::PayloadError> {
     let declared = headers
         .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok());
-    let mut buffer = BytesMut::new();
-    let mut fits = declared.is_none_or(|length| length <= limit as u64);
-    let mut seen = 0usize;
+        .and_then(|value| value.to_str().ok());
+    read_into(BoundedBody::new(declared, limit), payload).await
+}
+
+async fn read_into(
+    mut read: BoundedBody,
+    payload: &mut Payload,
+) -> Result<Option<Bytes>, actix_web::error::PayloadError> {
     let drain = tokio::time::sleep(DRAIN_TIME);
     tokio::pin!(drain);
     loop {
         let chunk = tokio::select! {
             chunk = std::future::poll_fn(|cx| Pin::new(&mut *payload).poll_next(cx)) => chunk,
-            () = &mut drain, if !fits => return Ok(None),
+            () = &mut drain, if !read.fits() => return Ok(None),
         };
         let Some(chunk) = chunk else {
-            return Ok(fits.then(|| buffer.freeze()));
+            return Ok(read.finish());
         };
-        let chunk = chunk?;
-        seen = seen.saturating_add(chunk.len());
-        if fits && seen <= limit {
-            buffer.extend_from_slice(&chunk);
-            continue;
-        }
-        if fits {
-            fits = false;
-            buffer = BytesMut::new();
-            drain
+        match read.push(chunk?) {
+            Progress::More => {}
+            Progress::Overflowed => drain
                 .as_mut()
-                .reset(tokio::time::Instant::now() + DRAIN_TIME);
-        }
-        if seen > limit.saturating_add(DRAIN_BYTES) {
-            return Ok(None);
+                .reset(tokio::time::Instant::now() + DRAIN_TIME),
+            Progress::Stop => return Ok(None),
         }
     }
 }
@@ -191,8 +181,13 @@ async fn read_bounded(
 fn json_response(status: http::StatusCode, body: String) -> HttpResponse {
     let status = status.as_u16();
     HttpResponse::build(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
-        .content_type(JSON)
+        .content_type(JSON_CONTENT_TYPE)
         .body(body)
+}
+
+fn refuse(client: &Client, error: &Error) -> HttpResponse {
+    log_refusal(client, error);
+    json_response(error.status(), error.body())
 }
 
 fn webhook_response(answer: WebhookResponse) -> HttpResponse {
@@ -205,6 +200,28 @@ fn webhook_response(answer: WebhookResponse) -> HttpResponse {
         }
     }
     response
+}
+
+/// Reads the bounded body and puts it back for the handler. `None` is a body
+/// that is exempt from hashing, left for the handler to stream.
+async fn buffer(request: &mut ServiceRequest) -> Result<Option<Bytes>, Error> {
+    let exempt = request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(body_hash_exempt);
+    if exempt {
+        return Ok(None);
+    }
+    let mut payload = request.take_payload();
+    match read_bounded(request.headers(), &mut payload, MAX_BODY_BYTES).await {
+        Ok(Some(bytes)) => {
+            request.set_payload(Payload::from(bytes.clone()));
+            Ok(Some(bytes))
+        }
+        Ok(None) => Err(body_too_large()),
+        Err(error) => Err(body_unreadable(error)),
+    }
 }
 
 impl<S, B> Service<ServiceRequest> for FartherShoreMiddleware<S>
@@ -233,11 +250,15 @@ where
                     .map_into_left_body());
             }
 
+            // A method this crate cannot name cannot have been signed.
+            let Some(method) = http_method(request.method()) else {
+                let answer = refuse(&client, &method_unreadable());
+                return Ok(request.into_response(answer).map_into_right_body());
+            };
             let uri = request.head().uri.clone();
-            if uri.path() == WEBHOOK_PATH {
+            if client.public_path(uri.path()) == WEBHOOK_PATH {
                 let limit = client.webhook_max_body_bytes();
                 let mut payload = request.take_payload();
-                let method = http_method(request.method());
                 let mut body = Bytes::new();
                 if method == http::Method::POST {
                     body = match read_bounded(request.headers(), &mut payload, limit).await {
@@ -257,55 +278,54 @@ where
                 return Ok(request.into_response(answer).map_into_right_body());
             }
 
-            // A request that cannot verify is refused before any of its body
-            // is read.
-            if let Err(error) = client.preflight(request.headers()) {
-                let answer = json_response(error.status(), error.body());
-                return Ok(request.into_response(answer).map_into_right_body());
-            }
-            let exempt = request
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(body_hash_exempt);
-            let buffered = if exempt {
-                None
-            } else {
-                let mut payload = request.take_payload();
-                let read = read_bounded(request.headers(), &mut payload, MAX_BODY_BYTES).await;
-                let refused = match read {
-                    Ok(Some(bytes)) => {
-                        request.set_payload(Payload::from(bytes.clone()));
-                        Ok(bytes)
-                    }
-                    Ok(None) => Err(body_too_large()),
-                    Err(error) => Err(body_unreadable(error)),
-                };
-                match refused {
-                    Ok(bytes) => Some(bytes),
-                    Err(error) => {
-                        let answer = json_response(error.status(), error.body());
-                        return Ok(request.into_response(answer).map_into_right_body());
-                    }
+            // A request whose headers do not carry a valid signature is
+            // refused before any of its body is kept.
+            let checking = client.check_signature(IncomingRequest {
+                method: method.clone(),
+                path: uri.path(),
+                raw_query: uri.query().unwrap_or_default(),
+                headers: request.headers(),
+                body: IncomingBody::Exempt,
+                response: None,
+            });
+            let proof = match checking.await {
+                Ok(proof) => proof,
+                Err(error) => {
+                    // Nothing of the body is kept. It is discarded, within
+                    // bounds, so the sender sees the refusal.
+                    let mut payload = request.take_payload();
+                    let _ = read_into(BoundedBody::discarding(MAX_BODY_BYTES), &mut payload).await;
+                    let answer = refuse(&client, &error);
+                    return Ok(request.into_response(answer).map_into_right_body());
+                }
+            };
+            let buffered = match buffer(&mut request).await {
+                Ok(buffered) => buffered,
+                Err(error) => {
+                    let answer = refuse(&client, &error);
+                    return Ok(request.into_response(answer).map_into_right_body());
                 }
             };
 
             let lane = ResponseLane::new();
-            let verifying = client.verify_request(IncomingRequest {
-                method: http_method(request.method()),
-                path: uri.path(),
-                raw_query: uri.query().unwrap_or_default(),
-                headers: request.headers(),
-                body: match &buffered {
-                    Some(bytes) => IncomingBody::Bytes(bytes),
-                    None => IncomingBody::Exempt,
+            let verifying = client.verify_checked(
+                proof,
+                IncomingRequest {
+                    method,
+                    path: uri.path(),
+                    raw_query: uri.query().unwrap_or_default(),
+                    headers: request.headers(),
+                    body: match &buffered {
+                        Some(bytes) => IncomingBody::Bytes(bytes),
+                        None => IncomingBody::Exempt,
+                    },
+                    response: Some(lane.clone()),
                 },
-                response: Some(lane.clone()),
-            });
+            );
             let context = match verifying.await {
                 Ok(context) => context,
                 Err(error) => {
-                    let answer = json_response(error.status(), error.body());
+                    let answer = refuse(&client, &error);
                     return Ok(request.into_response(answer).map_into_right_body());
                 }
             };
@@ -323,7 +343,12 @@ where
             request.extensions_mut().insert(context.clone());
             let guard = ResponseGuard::new(&context);
 
-            let mut response = service.call(request).await?;
+            let mut response = service.call(request).await.inspect_err(|error| {
+                fail_on_5xx(&guard, error.as_response_error().status_code());
+            })?;
+            if response.response().error().is_some() {
+                fail_on_5xx(&guard, response.status());
+            }
             // A complete body means the handler is done: usage it left on the
             // stream meter can still ride the response headers.
             if !matches!(response.response().body().size(), BodySize::Stream) {
@@ -344,6 +369,15 @@ where
                 })
                 .map_into_left_body())
         })
+    }
+}
+
+/// An error Actix answers as a `5xx` is a failure: no result reached the
+/// caller, so its usage is dropped. One answered with a lower status is an
+/// answer the app chose.
+fn fail_on_5xx(guard: &ResponseGuard, status: StatusCode) {
+    if status.is_server_error() {
+        guard.fail();
     }
 }
 
@@ -395,8 +429,8 @@ impl ResponseError for ReportError {
 
 /// The request method as the `http` crate names it. actix-web 4 builds on an
 /// older `http` crate, whose methods convert by name.
-fn http_method(method: &actix_web::http::Method) -> http::Method {
-    http::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(http::Method::GET)
+fn http_method(method: &actix_web::http::Method) -> Option<http::Method> {
+    http::Method::from_bytes(method.as_str().as_bytes()).ok()
 }
 
 #[cfg(test)]
@@ -408,6 +442,7 @@ mod tests {
     use futures_util::{stream, StreamExt};
 
     use super::*;
+    use crate::integration::DRAIN_BYTES;
 
     const LIMIT: usize = 4096;
 
@@ -468,5 +503,18 @@ mod tests {
             .await
             .unwrap();
         assert!(one_over.is_none());
+    }
+
+    #[test]
+    fn a_method_converts_by_name_and_is_never_guessed() {
+        let purge = actix_web::http::Method::from_bytes(b"PURGE").unwrap();
+        assert_eq!(http_method(&purge).unwrap().as_str(), "PURGE");
+        assert_eq!(
+            http_method(&actix_web::http::Method::DELETE),
+            Some(http::Method::DELETE)
+        );
+        let refusal = method_unreadable();
+        assert_eq!(refusal.code(), crate::ErrorCode::BadSignature);
+        assert_eq!(refusal.status(), http::StatusCode::UNAUTHORIZED);
     }
 }

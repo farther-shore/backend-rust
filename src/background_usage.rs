@@ -1,13 +1,13 @@
 //! Usage that no request caused: a running sandbox, stored data, a nightly
 //! job.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::client::Client;
-use crate::shared::Pending;
 use crate::usage::{validate_measurement, validate_units, Measurement, ReportError, Units, Usage};
 use crate::vocabulary::{BackgroundUsageStopReason, ErrorCode};
 
@@ -19,8 +19,9 @@ pub struct BackgroundUsage {
     /// The customer: [`SignedContext`](crate::SignedContext)'s
     /// `subscriber_id` from one of their requests.
     pub subscriber_id: String,
-    /// Where to report: the address your customers call, with the path
-    /// `/_fs/usage/reports`.
+    /// Where to report:
+    /// [`Context::report_url`](crate::Context::report_url) from one of their
+    /// requests.
     pub report_url: String,
     /// Your id for this usage, the same on every retry. A repeated id is
     /// counted once, so derive it from the work and the period it covers.
@@ -88,7 +89,8 @@ impl Client {
     /// when a report is answered, so report often.
     ///
     /// It needs no startup call, so a worker that serves no requests can
-    /// report too.
+    /// report too. Dropping the future does not interrupt a report it has
+    /// started: [`shutdown`](Self::shutdown) waits for it.
     ///
     /// # Errors
     ///
@@ -102,15 +104,19 @@ impl Client {
         report: BackgroundUsage,
     ) -> Result<BackgroundUsageResult, ReportError> {
         let body = report.body()?;
-        let _pending = Pending::new(&self.shared);
-        self.shared
-            .deliver_usage(
-                &report.report_url,
-                &self.shared.secret_key,
-                body,
-                read_answer,
-            )
+        // Its own task: the usage has happened, so a caller that goes away
+        // must not cancel the report half-way.
+        let (done, outcome) = tokio::sync::oneshot::channel();
+        let shared = Arc::clone(&self.shared);
+        self.shared.spawn(Box::pin(async move {
+            let result = shared
+                .deliver_usage(&report.report_url, &shared.secret_key, body, read_answer)
+                .await;
+            let _ = done.send(result);
+        }));
+        outcome
             .await
+            .unwrap_or_else(|_| Err(ReportError::not_recorded("the report did not finish")))
     }
 }
 
@@ -243,7 +249,7 @@ pub(crate) fn format_rfc3339(since_epoch: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use serde_json::Value;
 

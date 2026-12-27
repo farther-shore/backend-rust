@@ -66,29 +66,34 @@ value_set! {
     /// Farther Shore backend SDK uses the same codes, and
     /// [`status`](Self::status) gives the HTTP status each is answered with.
     pub enum ErrorCode {
-        /// The request carries no `x-fs-signature` header.
+        /// The request carries no `x-fs-signature-v2` header.
         MissingSignature => "missing_signature",
         /// A required platform header is missing or cannot be decoded.
         MalformedSignature => "malformed_signature",
-        /// The signing key is not one the platform publishes.
+        /// The request was signed for another secret key than this process's.
         UnknownKeyId => "unknown_key_id",
-        /// The platform's configuration or keys could not be loaded.
+        /// The platform's configuration could not be loaded.
         JwksUnavailable => "jwks_unavailable",
-        /// The signature does not match the request.
+        /// The signature does not match the request, or its certificate is
+        /// not one the platform issued.
         BadSignature => "bad_signature",
         /// The body is not the one that was signed, or could not be read.
         BodyHashMismatch => "body_hash_mismatch",
         /// The request was signed for another business or backend.
         RouteMismatch => "route_mismatch",
-        /// The timestamp is just outside the replay window.
+        /// Not raised by this version: a request just outside the signature
+        /// window is refused with
+        /// [`ExpiredSignature`](Self::ExpiredSignature).
         ClockSkew => "clock_skew",
-        /// The timestamp is outside the replay window.
+        /// The timestamp is outside the signature window, or the certificate
+        /// is outside its validity.
         ExpiredSignature => "expired_signature",
         /// The request id has been seen before.
         ReplayedNonce => "replayed_nonce",
         /// The body is larger than [`MAX_BODY_BYTES`](crate::MAX_BODY_BYTES).
         BodyTooLarge => "body_too_large",
-        /// The request is for an environment this backend does not serve.
+        /// The request is for an environment this backend does not serve, or
+        /// the platform's answer would have changed which one it is.
         EnvironmentMismatch => "environment_mismatch",
         /// The signed environment is not one the business has.
         EnvironmentUnknown => "environment_unknown",
@@ -116,9 +121,10 @@ value_set! {
         /// The handler failed for a reason that is not the caller's fault,
         /// such as usage that could not be recorded.
         InternalError => "internal_error",
-        /// The webhook signing secrets could not be loaded.
+        /// Not raised by this version: webhooks no longer have secrets.
         WebhookSecretsUnavailable => "webhook_secrets_unavailable",
-        /// No webhook signing secret is available for this secret key.
+        /// A [`Webhooks`](crate::webhooks::Webhooks) receiver used with no
+        /// client was given no usable secret key.
         WebhookSecretMissing => "webhook_secret_missing",
         /// A webhook delivery used a method other than `POST`.
         MethodNotAllowed => "method_not_allowed",
@@ -134,7 +140,7 @@ value_set! {
         StoreUnavailable => "store_unavailable",
         /// Another delivery of the same webhook is still running.
         InFlight => "in_flight",
-        /// The webhook handler returned an error.
+        /// The webhook handler returned an error or panicked.
         HandlerError => "handler_error",
         /// A meter, measure or dimension key is malformed.
         InvalidMeterKey => "invalid_meter_key",
@@ -197,6 +203,26 @@ impl ErrorCode {
             | Self::InvalidConfiguration => return None,
         };
         Some(status)
+    }
+}
+
+value_set! {
+    /// The precise reason a signature was refused, where it says more than
+    /// the [`ErrorCode`]. It travels as `reason` in the refusal's body and is
+    /// what [`Error::reason`](crate::Error::reason) returns.
+    pub enum SignatureRefusalReason {
+        /// The certificate is malformed, forged or for another purpose. The
+        /// code is `bad_signature`.
+        CertificateInvalid => "certificate_invalid",
+        /// The certificate names a platform root this release does not know:
+        /// update the SDK. The code is `bad_signature`.
+        UnknownPlatformRoot => "unknown_platform_root",
+        /// The certificate is outside its validity: check this server's
+        /// clock. The code is `expired_signature`.
+        CertificateExpired => "certificate_expired",
+        /// The request was signed for another secret key: check that
+        /// `FS_SECRET_KEY` is current. The code is `unknown_key_id`.
+        KeyNotAuthorized => "key_not_authorized",
     }
 }
 
@@ -271,7 +297,7 @@ value_set! {
     /// How far one-time-use enforcement reaches, from
     /// [`Client::replay_protection`](crate::Client::replay_protection).
     ///
-    /// A request older than the replay window is refused in every
+    /// A request older than the signature window is refused in every
     /// deployment. Inside the window, remembering request ids stops a
     /// captured request from being used again.
     pub enum ReplayMode {
@@ -324,14 +350,16 @@ impl WebhookClaim {
 value_set! {
     /// Why a webhook delivery's signature was not accepted.
     pub enum WebhookVerifyError {
-        /// A `webhook-id`, `webhook-timestamp` or `webhook-signature` header
-        /// is missing.
+        /// One of the delivery's `x-fs-*` signature headers is missing or
+        /// malformed.
         MissingHeaders => "missing_headers",
-        /// `webhook-timestamp` is not a unix timestamp.
+        /// `x-fs-webhook-timestamp` is not a unix timestamp.
         InvalidTimestamp => "invalid_timestamp",
-        /// The timestamp is more than five minutes from now.
+        /// The delivery was signed more than 60 seconds ago, or in the
+        /// future.
         TimestampOutOfTolerance => "timestamp_out_of_tolerance",
-        /// No signature matches any accepted secret.
+        /// The signature does not match the delivery, its certificate is not
+        /// one the platform issued, or it was signed for another secret key.
         NoMatchingSignature => "no_matching_signature",
     }
 }

@@ -64,7 +64,7 @@ where
     let cases = suite["cases"].as_array().unwrap();
     assert_eq!(
         cases.len(),
-        12,
+        14,
         "the conformance file changed: update this driver"
     );
 
@@ -94,7 +94,17 @@ where
             .request(Method::from_bytes(method.as_bytes()).unwrap(), &target)
             .content_type(content_type)
             .body(&body);
-        if signing == "valid" || signing == "valid-stream-marker" {
+        if signing == "valid-other-key" {
+            signed = signed.secret_key("fsrt_test_another");
+        }
+        if [
+            "valid",
+            "valid-stream-marker",
+            "valid-other-key",
+            "bad-signature",
+        ]
+        .contains(&signing)
+        {
             signed = signed.member(
                 caller["org"].as_str().unwrap(),
                 caller["subject"].as_str().unwrap(),
@@ -103,6 +113,9 @@ where
         }
         if let Some(signed_body) = request["signedBody"].as_str() {
             signed = signed.signed_body(signed_body.as_bytes());
+        }
+        if signing == "bad-signature" {
+            signed = signed.sent_as("another-request");
         }
         let headers = match signing {
             "none" => http::HeaderMap::new(),

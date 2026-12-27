@@ -1,8 +1,5 @@
 # Farther Shore Backend SDK for Rust
 
-> [!WARNING]
-> **Currently broken — not suitable for production use yet.** This SDK has not yet been updated for Farther Shore's platform signatures v2 cutover and will reject live gateway requests and webhooks. Use [`@farthershore/backend`](https://www.npmjs.com/package/@farthershore/backend) (`0.32.0+`) for production backends until v2 support lands here.
-
 [![Crates.io](https://img.shields.io/crates/v/farthershore-backend.svg)](https://crates.io/crates/farthershore-backend)
 [![Documentation](https://docs.rs/farthershore-backend/badge.svg)](https://docs.rs/farthershore-backend)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -39,8 +36,12 @@ Shore management API.
 
 ## Requirements
 
-- Rust 1.89 or later.
-- A [Tokio](https://tokio.rs) runtime.
+- Version 0.4.0 or later of this crate. Earlier versions cannot verify the
+  signatures the platform sends today.
+- Rust 1.89 or later. The newest release of a dependency can need a newer Rust
+  than this crate does; see [Versioning and support](#versioning-and-support).
+- A [Tokio](https://tokio.rs) runtime. A host without one, such as a
+  WebAssembly worker, is not supported.
 - One of the supported frameworks, or your own integration
   ([Other frameworks](#other-frameworks)):
 
@@ -49,6 +50,8 @@ Shore management API.
 | axum                                | 0.8                       | `axum`        |
 | actix-web                           | 4                         | `actix-web`   |
 | Any `tower` server (hyper, tonic …) | `http` 1, `tower` 0.3/0.5 | `tower`       |
+
+With tonic, unary calls only: see [tower, hyper and tonic](#tower-hyper-and-tonic).
 
 ## Installation
 
@@ -60,7 +63,7 @@ Or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-farthershore-backend = { version = "0.1", features = ["axum"] }
+farthershore-backend = { version = "0.4", features = ["axum"] }
 ```
 
 | Feature      | Enables                                                                       | Default |
@@ -114,14 +117,16 @@ as a handler argument, or take a `Caller`, which is a `Context` known to carry
 a caller: a handler that takes a `Caller` never runs for a request without
 one, which is answered with 401 `principal_required`.
 
-| `Context` method    | What it returns                                                                 |
-| ------------------- | ------------------------------------------------------------------------------- |
-| `principal()`       | The caller: `org_id` plus a member or service account. `None` if there is none. |
-| `permissions()`     | The caller's permissions.                                                       |
-| `credential_kind()` | `CredentialKind::PortalSession` or `CredentialKind::ApiKey`.                    |
-| `environment()`     | The environment the request was made in: production or a preview.               |
-| `request_id()`      | The request's id across the platform, for logs and support.                     |
-| `signed_context()`  | The subscription, plan and subscriber the request is served under.              |
+| `Context` method      | What it returns                                                                    |
+| --------------------- | ---------------------------------------------------------------------------------- |
+| `principal()`         | The caller: `org_id` plus a member or service account. `None` if there is none.    |
+| `permissions()`       | The caller's permissions.                                                          |
+| `credential_kind()`   | `CredentialKind::PortalSession` or `CredentialKind::ApiKey`.                       |
+| `environment()`       | The environment the request was made in: production or a preview.                  |
+| `environment_epoch()` | The version of that environment. It changes when one is deleted and created again. |
+| `request_id()`        | The request's id across the platform, for logs and support.                        |
+| `signed_context()`    | The subscription, plan and subscriber the request is served under.                 |
+| `report_url()`        | Where to report [usage that outlives the request](#background-usage-no-request).   |
 
 A caller is a customer organization and exactly one subject. Branch on the
 subject, or on its `SubjectKind`:
@@ -168,7 +173,7 @@ business's environments, so a header a caller sets cannot change it:
 | `Environment` | Production                    | A preview                             |
 | ------------- | ----------------------------- | ------------------------------------- |
 | `id`          | `None`                        | `Some`, and stable for its whole life |
-| `slug`        | the production slug           | Its slug, such as `pr-42`             |
+| `slug`        | the production slug           | Its generated slug, always the same   |
 | `kind`        | `EnvironmentKind::Production` | `EnvironmentKind::Preview`            |
 | `branch`      | `None`                        | The branch it follows, when known     |
 
@@ -199,10 +204,10 @@ fn by_branch<'a>(urls: &'a HashMap<String, String>, environment: &Environment) -
 ```
 
 Treat `None` as an error, and never fall back from a preview to production or
-the other way. To limit a deployment to some environments, use
-[`ClientBuilder::environments`](#configuration); anything else is refused with
-`environment_mismatch`. An environment your business does not have is refused
-with `environment_unknown`.
+the other way. An environment your business does not have is refused with
+`environment_unknown`. When each environment has a deployment of its own, say
+in code which one each process is ([Configuration](#one-process-per-deployment));
+a request for any other is then refused with `environment_mismatch`.
 
 ## Reporting usage
 
@@ -217,8 +222,9 @@ names as a `Transport`:
   response.
 - **After the response** (`Transport::PostStream`). Once the response has
   started, such as when streaming or from a task that outlives the handler,
-  usage is delivered with one signed call, retried on failure. Dropping the
-  `report` future does not interrupt that call.
+  usage is delivered with one signed call to the address the gateway signed
+  into the request, retried on failure. Dropping the `report` future does not
+  interrupt that call.
 
 ```rust,no_run
 use farthershore_backend::{Context, ReportError, Transport, Usage};
@@ -294,10 +300,6 @@ Malformed usage is a `ReportError::Invalid` with `invalid_meter_key`,
 
 ### Background usage: no request
 
-> **Not available yet.** This SDK does not yet read the report address from a
-> verified request, so its reports cannot reach the platform. Background usage
-> reporting works only in the Node SDK for now.
-
 Some usage has no request behind it: a running sandbox, stored data, a nightly
 job. Declare it in your business with `fs.backgroundUsage()`, save the
 customer's `subscriber_id` and the report address when they start the work, and
@@ -306,12 +308,22 @@ report while it runs:
 ```rust,no_run
 use std::time::SystemTime;
 
-use farthershore_backend::{BackgroundUsage, Client, ReportError, Usage};
+use farthershore_backend::{BackgroundUsage, Caller, Client, ReportError, Usage};
 
+/// Save this with the work: it outlives the request and the process.
 struct Sandbox {
     id: String,
     subscriber_id: String,
     report_url: String,
+}
+
+/// Runs in the request that starts the work.
+fn start_sandbox(fs: &Caller, id: String) -> Option<Sandbox> {
+    Some(Sandbox {
+        id,
+        subscriber_id: fs.claims().subscriber_id.clone()?,
+        report_url: fs.report_url().to_owned(),
+    })
 }
 
 /// Returns whether the sandbox must stop.
@@ -335,11 +347,12 @@ async fn report_minute(
 }
 ```
 
-`report_url` is the report address of one of the customer's requests. The amount
-is the same `Usage` a request reports. It is drawn from the same balance and
+Any verified request of that customer has the right `report_url`. The amount is
+the same `Usage` a request reports. It is drawn from the same balance and
 counted against the same limits as the customer's requests. The work has already
 happened, so a report is counted even when nothing is left, and `stop` tells you
-to end the work. `stop_reason` is a `BackgroundUsageStopReason`. The work can
+to end the work. Dropping the future does not cancel the report: it is
+delivered by its own task. `stop_reason` is a `BackgroundUsageStopReason`. The work can
 only stop when a report is answered, so report often.
 
 `ReportError::NotRecorded` means the usage is not confirmed. When its `status` is
@@ -371,24 +384,45 @@ fn client() -> Result<Client, farthershore_backend::Error> {
 }
 ```
 
-Deliveries are verified with the [Standard Webhooks](https://www.standardwebhooks.com)
-scheme (HMAC-SHA256, constant-time, 300 second tolerance) before a handler
-runs; the signing secrets are loaded with your secret key. An accepted
-delivery is answered 200 with a `WebhookOutcome`: `Handled`, `Ignored` (no
-handler for the type), `UnknownType` (a type newer than this SDK; see
-`Webhooks::on_unknown`) or `Duplicate`. A handler that returns an error is
-answered 500 `handler_error` and the platform retries.
+A handler runs only for a delivery that Farther Shore signed for your secret
+key within the last 60 seconds. There is no webhook secret to store or rotate,
+and the check makes no network call. An accepted delivery is answered 200 with
+a `WebhookOutcome`: `Handled`, `Ignored` (no handler for the type),
+`UnknownType` (a type newer than this SDK; see `Webhooks::on_unknown`) or
+`Duplicate`. A handler that returns an error or panics is answered 500
+`handler_error`, and the platform retries. The failure is logged as a warning
+with the delivery id, the event type and the error, and so is a `WebhookStore`
+that fails.
 
 The platform delivers at least once. Make each handler safe to repeat on
 `delivery.webhook_id`, or give `Webhooks::store` a `WebhookStore` backed by
 your database (see [Concurrency and deployment](#concurrency-and-deployment)).
 `Webhooks::on_rejected` and `Webhooks::on_duplicate` observe refusals and
-duplicates for logs and metrics; they cannot change the answer.
+duplicates for logs and metrics; they cannot change the answer, even when they
+panic.
 
-To receive on a route of your own, with no client, set the endpoint's secret
-with `Webhooks::secret` and call `Webhooks::handle`, or check a signature
-alone with `webhooks::verify_webhook`, which returns a `WebhookVerifyError`.
-To test a receiver, sign deliveries with `testing::webhook` ([Testing](#testing)).
+To receive on a route of your own, with no client, give the receiver your
+secret key with `Webhooks::secret_key` and call `Webhooks::handle`. To check a
+signature alone, use `verify_webhook`, which returns a `WebhookVerifyError`:
+
+```rust
+use farthershore_backend::webhooks::{verify_webhook, WebhookVerifyError};
+use farthershore_backend::PINNED_PLATFORM_ROOTS;
+
+/// Returns the delivery's id. `body` is the raw body, exactly as received.
+fn check(
+    headers: &http::HeaderMap,
+    body: &[u8],
+    secret_key: &str,
+) -> Result<String, WebhookVerifyError> {
+    let verified = verify_webhook(headers, body, secret_key, PINNED_PLATFORM_ROOTS)?;
+    Ok(verified.id)
+}
+```
+
+It says only that Farther Shore signed the delivery for your key. Which
+business and environment it is for is in the body, and comparing those with
+your own is up to you. To test a receiver, see [Testing](#testing).
 
 ## Frameworks
 
@@ -396,12 +430,28 @@ Every integration does the same things: it refuses a request that cannot
 verify from its headers alone, reads the raw body (up to 10 MiB), verifies the
 request, attaches the `Context`, removes the inbound `x-fs-*` headers so the
 context is the only source of identity, and settles usage when the response
-closes. A body whose content type is `multipart/form-data`,
+closes. A request it refuses is logged as a warning with the error code and an
+explanation, never with a header, key or body. A body whose content type is `multipart/form-data`,
 `application/octet-stream` or `text/event-stream` is not read: it is left for
 your handler to stream.
 
-Mount the integration outermost, around every route the gateway calls. Health
-checks the gateway does not call belong outside it.
+Mount the integration outermost, around every route the gateway calls, and
+before any layer that reads the request body. Health checks the gateway does
+not call belong outside it. A body that a layer in front already read is
+refused with `400 raw_body_unavailable` when the request declares its length.
+A body sent with no `Content-Length` (chunked, or over HTTP/2 without one) and
+read in front of the integration cannot be told from a request with no body,
+so the SDK verifies an empty one.
+
+A failed request is not billed. When the service inside the integration
+returns an error, or a handler panics, before the response starts, the usage
+it had reported and its open stream meter are dropped: the caller got no
+result. Under Actix that is a handler's error answered as a `5xx`; one answered
+with a lower status, a refusal such as `403 permission_denied`, and a response
+your handler built itself keep the usage. An axum handler cannot return an
+error to the layer, so whatever it returns is a response and keeps the usage.
+A caller that goes away before the response starts changes nothing: the usage
+is delivered afterwards.
 
 ### axum
 
@@ -409,7 +459,25 @@ Shown in the [quick start](#quick-start). `Context` and `Caller` are
 extractors, and `Error` and `ReportError` are responses, so `?` answers a
 refused request correctly. The layer hands the verified bytes on, so `Json`,
 `Form` and `Bytes` work unchanged; axum's own 2 MiB `DefaultBodyLimit` still
-applies to them.
+applies to them. `Option<Caller>` and `Option<Context>` are `None` where the
+plain extractor would refuse, for a handler that also serves requests without
+a caller.
+
+**Put the layer around the whole router.** The layer receives webhooks at
+`/_fs/webhooks` without a route of yours, from the router's fallback, so it
+has to be where axum sends an unmatched path:
+
+- `Router::layer`, called after the last `route`, wraps the routes and the
+  fallback. Use it.
+- `Router::route_layer` wraps matched routes only: webhooks are answered 404.
+- A layered router under `Router::nest` only sees paths below its prefix:
+  webhooks are answered 404. Layer the outer router instead.
+- `a.merge(b)` keeps the fallback of `b`. To keep routes such as health
+  checks outside the layer, merge the layered router last:
+  `Router::new().merge(health).merge(api)`.
+
+Check it with a test that posts a signed webhook
+(`Platform::webhook` in [Testing](#testing)) through the router you serve.
 
 ### actix-web
 
@@ -443,7 +511,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Register `FartherShore` last so it runs first, before any middleware that
 rewrites the path: the signature covers the path exactly as it was sent.
 
-### tower and hyper
+Wrap the `App`, not a `web::scope`. Middleware on a scope only runs for
+paths under it, so it never receives the webhooks sent to `/_fs/webhooks`.
+
+The middleware hands the verified bytes on, up to 10 MiB, and actix-web's
+extractors then apply their own smaller limits: 2 MiB for `web::Json`,
+256 KiB for `web::Bytes` and `String`, and 32 KiB for `web::Form` (16 KiB
+before actix-web 4.10). Raise the
+ones you use with `web::JsonConfig`, `web::PayloadConfig` and
+`web::FormConfig`.
+
+### tower, hyper and tonic
 
 `FartherShoreLayer` is a plain `tower` layer over `http` 1 requests. The
 wrapped service finds the `Context` in the request extensions:
@@ -463,6 +541,57 @@ fn caller_org<B>(request: &Request<B>) -> Option<&str> {
     Some(&fs.principal()?.org_id)
 }
 ```
+
+**hyper.** hyper 1 has its own service trait. Wrap your `tower` service in
+the layer once, and give each connection a clone of it:
+
+```rust,no_run
+use std::convert::Infallible;
+
+use bytes::Bytes;
+use farthershore_backend::tower::{FartherShoreLayer, RequestBody};
+use farthershore_backend::{Client, Context};
+use http::{Request, Response};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use tower::{Layer, ServiceExt};
+
+async fn whoami(request: Request<RequestBody<Incoming>>) -> Result<Response<Full<Bytes>>, Infallible> {
+    let org = request
+        .extensions()
+        .get::<Context>()
+        .and_then(|fs| fs.principal())
+        .map(|principal| principal.org_id.clone())
+        .unwrap_or_default();
+    Ok(Response::new(Full::new(Bytes::from(org))))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let fs = Client::from_env()?;
+    let service = FartherShoreLayer::new(fs).layer(tower::service_fn(whoami));
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", 3000)).await?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let service = service.clone();
+        tokio::spawn(async move {
+            let service =
+                hyper::service::service_fn(move |request| service.clone().oneshot(request));
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}
+```
+
+**tonic.** `Server::builder().layer(FartherShoreLayer::new(fs))` verifies
+unary calls. The layer reads a request's whole body to check it before your
+service runs, so a call that streams its request waits until the caller has
+finished sending; do not put client-streaming or bidirectional calls behind
+it. A request it refuses is answered with the HTTP status and JSON body
+described under [Errors](#errors), not with a gRPC status.
 
 ### Other frameworks
 
@@ -495,9 +624,27 @@ async fn verify(
 
 Answer an `Error` with `error.status()` and `error.body()`. After the handler,
 add what `lane.close()` returns to the response headers, and hold an
-`integration::ResponseGuard` until the response closes. The `integration`
-module's documentation lists every step, and the three built-in integrations
-use nothing else.
+`integration::ResponseGuard` until the response closes. Call
+`integration::log_refusal` for each request you refuse. When
+`fs.public_path(path)` equals `WEBHOOK_PATH`, hand the raw body to
+`fs.handle_webhook` instead of verifying a request. The `integration` module's
+documentation lists every step, and the three built-in integrations use nothing
+else. One of those steps is `fs.check_signature`, which proves the signature
+from the headers before you read a body; pass its proof to `fs.verify_checked`
+in place of `verify_request`.
+
+Where the other frameworks stand:
+
+- **poem and salvo** each have a `tower-compat` feature that mounts a `tower`
+  layer; use `FartherShoreLayer` through it. This crate does not test them.
+- **warp** filters become a `tower` service with `warp::service`; wrap that
+  service in `FartherShoreLayer`. This crate does not test it.
+- **Rocket** has no middleware that can answer a request, so write a request
+  guard that follows the steps above: buffer the body, call `verify_request`,
+  and return the `Context`. Mount a route at `WEBHOOK_PATH` for webhooks.
+- **AWS Lambda** with `lambda_http` runs a `tower` service, so an axum router
+  with the layer works as it is. Read
+  [Hosts that freeze after the response](#hosts-that-freeze-after-the-response).
 
 ## Configuration
 
@@ -513,40 +660,122 @@ fn client(secret_key: String) -> Result<Client, farthershore_backend::Error> {
         .secret_key(secret_key)
         .instance_id("api-1")
         .nonce_store(MemoryNonceStore::with_capacity(2_000_000))
-        .environments([EnvironmentSelector::Production])
+        .backend("api")
+        .environment(EnvironmentSelector::production())
         .on_warning(|message| log::warn!("farther shore: {message}"))
         .build()
 }
 ```
 
-| `ClientBuilder` method | Type                                            | Default                                        | Purpose                                                                         |
-| ---------------------- | ----------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------- |
-| `secret_key`           | `impl Into<String>`                             | the `FS_SECRET_KEY` environment variable       | Your business's secret key: `fsrt_live_…` or `fsrt_test_…`                      |
-| `api_url`              | `impl Into<String>`                             | the production Farther Shore API               | The API base URL, for a non-production platform                                 |
-| `http_client`          | `impl HttpClient`                               | a new `reqwest::Client`                        | The client used to call the Farther Shore API                                   |
-| `nonce_store`          | `impl NonceStore`                               | `MemoryNonceStore`: 1,000,000 ids              | Where accepted request ids are remembered                                       |
-| `environments`         | `impl IntoIterator<Item = EnvironmentSelector>` | every environment the key serves               | Narrows the environments this client serves                                     |
-| `webhooks`             | `Webhooks`                                      | no handlers                                    | Handlers for platform webhooks                                                  |
-| `on_warning`           | `impl Fn(&str)`                                 | the `log` crate, `warn`, target `farthershore` | Where warnings are written; must not block (it runs on the usage delivery task) |
-| `instance_id`          | `impl Into<String>`                             | none                                           | Names this process in the health it reports                                     |
+| `ClientBuilder` method | Type                                     | Default                                        | Purpose                                                                         |
+| ---------------------- | ---------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------- |
+| `secret_key`           | `impl Into<String>`                      | the `FS_SECRET_KEY` environment variable       | Your business's secret key: `fsrt_live_…` or `fsrt_test_…`                      |
+| `backend`              | `impl Into<String>`                      | the one the key is for                         | The one backend this process is. Needs `environment`                            |
+| `environment`          | `EnvironmentSelector`                    | every environment the key serves               | The one environment this process serves                                         |
+| `base_path`            | `impl Into<String>`                      | none                                           | The path of this backend's origin, such as `/api`, when your host passes it on  |
+| `api_url`              | `impl Into<String>`                      | the production Farther Shore API               | The API base URL, for a non-production platform                                 |
+| `http_client`          | `impl HttpClient`                        | a new `reqwest::Client`                        | The client used to call the Farther Shore API                                   |
+| `nonce_store`          | `impl NonceStore`                        | `MemoryNonceStore`: 1,000,000 ids              | Where accepted request ids are remembered                                       |
+| `webhooks`             | `Webhooks`                               | no handlers                                    | Handlers for platform webhooks                                                  |
+| `on_warning`           | `impl Fn(&str)`                          | the `log` crate, `warn`, target `farthershore` | Where warnings are written; must not block (it runs on the usage delivery task) |
+| `instance_id`          | `impl Into<String>`                      | none                                           | Names this process in the health it reports                                     |
+| `trusted_roots`        | `impl IntoIterator<Item = PlatformRoot>` | `PINNED_PLATFORM_ROOTS`                        | Whose signatures are trusted. Only tests change it                              |
 
-`EnvironmentSelector::Production`, `EnvironmentSelector::Preview(slug_or_id)`
-and `EnvironmentSelector::AllPreviews` only narrow: they never admit an
-environment the key does not serve. An empty list or an empty preview name is
-an `invalid_configuration` error from `build`, as is a malformed webhook
-secret.
+Write `base_path` as it appears in the URL, percent-encoded: `/caf%C3%A9`, not
+`/café`, which `build` refuses with `invalid_configuration`.
 
-`Webhooks` has its own options: `secret` (set secrets in code instead of
-loading them), `max_body_bytes` (default 1 MiB, `WEBHOOK_MAX_BODY_BYTES`),
-`store`, `on_unknown`, `on_rejected` and `on_duplicate`.
+`Webhooks` has its own options: `max_body_bytes` (default 1 MiB,
+`WEBHOOK_MAX_BODY_BYTES`), `store`, `on_unknown`, `on_rejected` and
+`on_duplicate`. `secret_key` and `trusted_roots` are for a receiver used with
+no client; one given to a client uses the client's.
+
+### One process per deployment
+
+By default a client serves every environment its secret key serves. When each
+environment has its own deployment, say in code which backend and which
+environment this process is:
+
+```rust
+use farthershore_backend::{Client, EnvironmentSelector};
+
+let production = Client::builder()
+    .backend("api")
+    .environment(EnvironmentSelector::production());
+let preview = Client::builder()
+    .backend("api")
+    .environment(EnvironmentSelector::preview("pr-42")); // its name, slug or id
+# let _ = (production, preview);
+```
+
+Such a client is for exactly that one deployment. A request for another backend
+is refused with `route_mismatch`. A request or webhook for another environment
+is refused with `environment_mismatch`, and so is a request for an environment
+that was since deleted and created again under the same name. Read the two names
+from your own settings if you like; the SDK reads no variable but the secret
+key.
+
+`environment` without `backend` only narrows what the key serves; it never
+widens it. A name that fits more than one preview, one's name and another's
+slug, selects none of them, and their requests are refused with
+`environment_mismatch`: use the id. `build` returns `invalid_configuration` for
+`backend` without `environment`, and for a name that is empty, has space around
+it or means more than one environment, such as `*` or `all`.
+
+A process stays the deployment it started as. If the platform's configuration
+ever comes back for another business, backend or environment, the SDK refuses it
+with `environment_mismatch`, never uses it, and refuses requests until the
+platform answers for this deployment again.
+
+### Loading the configuration
 
 The client loads its configuration on the first request; `fs.ready().await`
-loads it eagerly. Once its configuration and the gateway's public keys are
-cached, verifying a request makes no network call. Keys are refreshed every
-five minutes; if a refresh fails, cached keys keep working until they are
-fifteen minutes old, and then requests are refused rather than trusting keys
-that may have been revoked. To use an HTTP client other than `reqwest`,
-disable default features and implement `HttpClient`.
+loads it eagerly. After that, verifying a request makes no network call: the
+SDK carries the public keys it trusts, `PINNED_PLATFORM_ROOTS`, and each request
+brings a short-lived certificate signed by one of them. The configuration is
+refreshed as often as the platform asks.
+
+If a refresh fails, the cached configuration keeps working for five minutes
+after the refresh was due, and then requests are refused with
+`jwks_unavailable`. An outage costs your customers little: a request waits at
+most 2 seconds for a due refresh before it goes on with the cached
+configuration, and after a failure the next attempt is 30 seconds later. An
+answer that is not a configuration, such as a proxy's HTML page, counts as a
+failure. With nothing cached to use, or for a route or environment the client
+does not know, a request waits up to 10 seconds.
+
+Two answers are decisions, not failures: a rejected secret key
+(`invalid_token`) and a configuration for another deployment
+(`environment_mismatch`). After either, every request is refused, whatever is
+cached, until a load succeeds.
+
+`fs.ready_with_routes(..)` also compares the routes your app serves with the
+ones your business declares. A router cannot be asked for its routes, so pass
+them:
+
+```rust,no_run
+use farthershore_backend::{Client, Error, Method};
+
+async fn start(fs: &Client) -> Result<(), Error> {
+    let report = fs
+        .ready_with_routes([
+            (Method::POST, "/v1/widgets"),
+            (Method::GET, "/v1/widgets/{id}"),
+        ])
+        .await?;
+    if !report.in_sync {
+        log::warn!("this app does not serve the routes its business declares");
+    }
+    Ok(())
+}
+```
+
+The returned `RouteReport` says what was found. A declared route that was
+waiting to be served is confirmed, and a difference is reported to the platform.
+Neither a difference nor a failed report stops your app from starting; only a
+configuration that cannot be loaded is an error.
+
+To use an HTTP client other than `reqwest`, disable default features and
+implement `HttpClient`.
 
 ## Errors
 
@@ -557,7 +786,7 @@ The tree is small:
   carries `code()` (an `ErrorCode`), `status()` (an `http::StatusCode`),
   `message()` for your logs (never sent to the caller), and
   `std::error::Error::source()` when there is an underlying cause. Its body is
-  `{"error": "<code>"}`.
+  `{"error": "<code>"}`, and a refusal may add details such as a `reason`.
 - **`ReportError`** says why usage was not recorded: `Invalid { code, .. }`
   for malformed usage, `NotRecorded { transport, reason, platform_code, status }`
   when delivery failed. It converts into a 500 `internal_error` `Error`, with
@@ -574,7 +803,7 @@ use farthershore_backend::{Error, ErrorCode};
 
 fn log_refusal(error: &Error) {
     match error.code() {
-        ErrorCode::ExpiredSignature | ErrorCode::ClockSkew => {
+        ErrorCode::ExpiredSignature => {
             log::warn!("check this server's clock: {error}");
         }
         ErrorCode::PermissionDenied => {
@@ -590,61 +819,68 @@ Every code is shared by the four Farther Shore backend SDKs, and
 codes that are never an HTTP answer). `tests/vocabulary.rs` checks the table
 against the shared vocabulary.
 
-| Code                          | `ErrorCode::`               | Status | Meaning                                                       |
-| ----------------------------- | --------------------------- | ------ | ------------------------------------------------------------- |
-| `missing_signature`           | `MissingSignature`          | 401    | The request did not come through the gateway                  |
-| `malformed_signature`         | `MalformedSignature`        | 401    | A required platform header is missing or unreadable           |
-| `unknown_key_id`              | `UnknownKeyId`              | 401    | The signing key is not one the platform publishes             |
-| `jwks_unavailable`            | `JwksUnavailable`           | 401    | The configuration or the gateway's keys could not be loaded   |
-| `bad_signature`               | `BadSignature`              | 401    | The signature does not match the request                      |
-| `body_hash_mismatch`          | `BodyHashMismatch`          | 401    | The body is not the one that was signed, or could not be read |
-| `route_mismatch`              | `RouteMismatch`             | 401    | The request was signed for another business or backend        |
-| `clock_skew`                  | `ClockSkew`                 | 401    | The request is just outside the replay window                 |
-| `expired_signature`           | `ExpiredSignature`          | 401    | The request is older than the replay window                   |
-| `replayed_nonce`              | `ReplayedNonce`             | 401    | The request has been seen before                              |
-| `body_too_large`              | `BodyTooLarge`              | 413    | The body is larger than 10 MiB                                |
-| `environment_mismatch`        | `EnvironmentMismatch`       | 401    | The request is for an environment this backend does not serve |
-| `environment_unknown`         | `EnvironmentUnknown`        | 401    | The signed environment is not one of the business's           |
-| `missing_token`               | `MissingToken`              | 401    | No secret key was set (from `build`)                          |
-| `invalid_token`               | `InvalidToken`              | 401    | The secret key is malformed or the platform rejected it       |
-| `context_unverified`          | `ContextUnverified`         | 401    | No verified context, or its caller claims are invalid         |
-| `principal_required`          | `PrincipalRequired`         | 401    | The route needs a caller and the request has none             |
-| `member_subject_required`     | `MemberSubjectRequired`     | 403    | The operation needs a member                                  |
-| `service_subject_required`    | `ServiceSubjectRequired`    | 403    | The operation needs a service account                         |
-| `surface_not_allowed`         | `SurfaceNotAllowed`         | 403    | The platform refused the request's surface                    |
-| `route_unknown`               | `RouteUnknown`              | 403    | This backend does not serve the signed route                  |
-| `permission_denied`           | `PermissionDenied`          | 403    | The caller lacks a required permission                        |
-| `invalid_json`                | `InvalidJson`               | 400    | A body that must be JSON is not                               |
-| `internal_error`              | `InternalError`             | 500    | The handler failed, for example usage could not be recorded   |
-| `webhook_secrets_unavailable` | `WebhookSecretsUnavailable` | 503    | The webhook signing secrets could not be loaded               |
-| `webhook_secret_missing`      | `WebhookSecretMissing`      | 503    | No webhook signing secret is available for this key           |
-| `method_not_allowed`          | `MethodNotAllowed`          | 405    | A webhook delivery used a method other than `POST`            |
-| `payload_too_large`           | `PayloadTooLarge`           | 413    | A webhook body is larger than the limit                       |
-| `raw_body_unavailable`        | `RawBodyUnavailable`        | 400    | A webhook body could not be read                              |
-| `invalid_envelope`            | `InvalidEnvelope`           | 400    | A webhook body is not a well-formed platform event            |
-| `business_mismatch`           | `BusinessMismatch`          | 401    | A webhook is for another business                             |
-| `store_unavailable`           | `StoreUnavailable`          | 503    | Your `WebhookStore` returned an error                         |
-| `in_flight`                   | `InFlight`                  | 503    | Another delivery of the same webhook is still running         |
-| `handler_error`               | `HandlerError`              | 500    | Your webhook handler returned an error                        |
-| `invalid_meter_key`           | `InvalidMeterKey`           | none   | A meter, measure or dimension key is malformed                |
-| `invalid_meter_value`         | `InvalidMeterValue`         | none   | A usage value is malformed, or a request has too many         |
-| `invalid_units_consumed`      | `InvalidUnitsConsumed`      | none   | A `units_consumed` entry is malformed                         |
-| `invalid_background_usage`    | `InvalidBackgroundUsage`    | none   | A `BackgroundUsage` field is missing or malformed             |
-| `invalid_configuration`       | `InvalidConfiguration`      | none   | The client was built with an option it cannot honour          |
+| Code                          | `ErrorCode::`               | Status | Meaning                                                          |
+| ----------------------------- | --------------------------- | ------ | ---------------------------------------------------------------- |
+| `missing_signature`           | `MissingSignature`          | 401    | The request did not come through the gateway                     |
+| `malformed_signature`         | `MalformedSignature`        | 401    | A required platform header is missing or unreadable              |
+| `unknown_key_id`              | `UnknownKeyId`              | 401    | The request was signed for another secret key than this one      |
+| `jwks_unavailable`            | `JwksUnavailable`           | 401    | The configuration could not be loaded                            |
+| `bad_signature`               | `BadSignature`              | 401    | The signature or its certificate does not match the request      |
+| `body_hash_mismatch`          | `BodyHashMismatch`          | 401    | The body is not the one that was signed, or could not be read    |
+| `route_mismatch`              | `RouteMismatch`             | 401    | The request was signed for another business or backend           |
+| `clock_skew`                  | `ClockSkew`                 | 401    | Not used by this version                                         |
+| `expired_signature`           | `ExpiredSignature`          | 401    | The request is over a minute old, or its certificate has expired |
+| `replayed_nonce`              | `ReplayedNonce`             | 401    | The request has been seen before                                 |
+| `body_too_large`              | `BodyTooLarge`              | 413    | The body is larger than 10 MiB                                   |
+| `environment_mismatch`        | `EnvironmentMismatch`       | 401    | The request is for an environment this process does not serve    |
+| `environment_unknown`         | `EnvironmentUnknown`        | 401    | The signed environment is not one of the business's              |
+| `missing_token`               | `MissingToken`              | 401    | No secret key was set (from `build`)                             |
+| `invalid_token`               | `InvalidToken`              | 401    | The secret key is malformed or the platform rejected it          |
+| `context_unverified`          | `ContextUnverified`         | 401    | No verified context, or its caller claims are invalid            |
+| `principal_required`          | `PrincipalRequired`         | 401    | The route needs a caller and the request has none                |
+| `member_subject_required`     | `MemberSubjectRequired`     | 403    | The operation needs a member                                     |
+| `service_subject_required`    | `ServiceSubjectRequired`    | 403    | The operation needs a service account                            |
+| `surface_not_allowed`         | `SurfaceNotAllowed`         | 403    | The platform refused the request's surface                       |
+| `route_unknown`               | `RouteUnknown`              | 403    | This backend does not serve the signed route                     |
+| `permission_denied`           | `PermissionDenied`          | 403    | The caller lacks a required permission                           |
+| `invalid_json`                | `InvalidJson`               | 400    | A body that must be JSON is not                                  |
+| `internal_error`              | `InternalError`             | 500    | The handler failed, for example usage could not be recorded      |
+| `webhook_secrets_unavailable` | `WebhookSecretsUnavailable` | 503    | Not used by this version                                         |
+| `webhook_secret_missing`      | `WebhookSecretMissing`      | 503    | A `Webhooks` receiver used with no client has no secret key      |
+| `method_not_allowed`          | `MethodNotAllowed`          | 405    | A webhook delivery used a method other than `POST`               |
+| `payload_too_large`           | `PayloadTooLarge`           | 413    | A webhook body is larger than the limit                          |
+| `raw_body_unavailable`        | `RawBodyUnavailable`        | 400    | The request or webhook body was read before the SDK saw it       |
+| `invalid_envelope`            | `InvalidEnvelope`           | 400    | A webhook body is not a well-formed platform event               |
+| `business_mismatch`           | `BusinessMismatch`          | 401    | A webhook is for another business                                |
+| `store_unavailable`           | `StoreUnavailable`          | 503    | Your `WebhookStore` returned an error or panicked                |
+| `in_flight`                   | `InFlight`                  | 503    | Another delivery of the same webhook is still running            |
+| `handler_error`               | `HandlerError`              | 500    | Your webhook handler returned an error or panicked               |
+| `invalid_meter_key`           | `InvalidMeterKey`           | none   | A meter, measure or dimension key is malformed                   |
+| `invalid_meter_value`         | `InvalidMeterValue`         | none   | A usage value is malformed, or a request has too many            |
+| `invalid_units_consumed`      | `InvalidUnitsConsumed`      | none   | A `units_consumed` entry is malformed                            |
+| `invalid_background_usage`    | `InvalidBackgroundUsage`    | none   | A `BackgroundUsage` field is missing or malformed                |
+| `invalid_configuration`       | `InvalidConfiguration`      | none   | The client was built with an option it cannot honour             |
 
-A failure to load the configuration keeps the status the platform answered
-with, so `jwks_unavailable` or `invalid_token` can arrive with another status
-during an outage.
+A refused signature may say more in `error.reason()`, a
+`SignatureRefusalReason`, which is also in the response body, as in
+`{"error": "unknown_key_id", "reason": "key_not_authorized"}`:
+
+| Reason                  | With                | What to do                                                         |
+| ----------------------- | ------------------- | ------------------------------------------------------------------ |
+| `key_not_authorized`    | `unknown_key_id`    | Check that `FS_SECRET_KEY` is this backend's current key           |
+| `unknown_platform_root` | `bad_signature`     | Update this crate: the platform signs with a root it does not know |
+| `certificate_expired`   | `expired_signature` | Check the host's clock                                             |
+| `certificate_invalid`   | `bad_signature`     | Nothing: the request did not come from the platform                |
 
 ## Testing
 
 The `testing` feature provides a fake platform that runs in process, with no
-network. It signs requests the way the gateway does, signs webhooks the way
-the platform does, and records the usage your backend reports.
+network and no real key. It signs requests and webhooks the way the platform
+does, under a root of its own, and records the usage your backend reports.
 
 ```toml
 [dev-dependencies]
-farthershore-backend = { version = "0.1", features = ["axum", "testing"] }
+farthershore-backend = { version = "0.4", features = ["axum", "testing"] }
 tower = { version = "0.5", features = ["util"] }
 ```
 
@@ -709,13 +945,20 @@ let event = platform
 # let _ = (request, event);
 ```
 
-`testing::webhook(..)` signs a delivery with no `Platform`, for a receiver
-built with `Webhooks::secret`. `Platform::reports()` returns usage delivered
-after a response started; `fail_next_reports(n)` and
+`platform.client()` and `platform.client_builder()` trust the fake platform's
+root. A client or a `Webhooks` receiver you build yourself needs
+`.trusted_roots(platform.trusted_roots())`.
+
+To test that your app refuses what it should, sign for something else:
+`secret_key(..)` for another secret key, `backend(..)` for another backend,
+`environment_epoch(..)` for an environment that was deleted and created again,
+and `at(..)` for another time. `serve_production_only()` and
+`serve_previews_only(&[..])` narrow what the key serves.
+
+`Platform::reports()` returns usage delivered after a response started;
+`fail_next_reports(n)` and
 `fail_next(PlatformCall::Configuration, n, StatusCode::SERVICE_UNAVAILABLE)`
-make calls fail; `calls()` lists the calls made; `serve_production_only()` and
-`serve_previews_only(&[..])` narrow the key's scope so you can assert the
-refusals.
+make calls fail; `calls()` lists the calls made.
 
 ## Concurrency and deployment
 
@@ -724,7 +967,7 @@ runtime, and share it. It is `Send + Sync` and cheap to clone (a reference
 count); one client serves every core of a multi-threaded runtime and every
 actix-web worker.
 
-- Configuration and keys are read from a snapshot that a refresh swaps in, so
+- The configuration is read from a snapshot that a refresh swaps in, so
   requests never wait for each other to read them, and concurrent refreshes
   share one call to the platform.
 - Verifying a request is CPU work of roughly 25 microseconds, most of it the
@@ -742,15 +985,15 @@ as `mimalloc`.
 leader, and any replica can serve any request. Two things are per process by
 default, and each takes a shared store:
 
-- **Replay protection.** A request outside the replay window (300 seconds,
+- **Replay protection.** A request outside the replay window (60 seconds,
   plus 5 seconds of clock skew) is refused everywhere. Inside it, each process
   remembers the request ids it accepted, so with the default in-memory store a
   captured request could be replayed once against each other replica.
   `fs.replay_protection()` returns `ReplayMode::SingleInstance` or
   `ReplayMode::Shared`. To enforce it across replicas, implement `NonceStore`
-  over a store they share, and **keep each id for at least 605 seconds** (the
-  built-in store keeps 610). A store that returns an error refuses the
-  request.
+  over a store they share, and **keep each id for at least 70 seconds**, as the
+  built-in store does: the window, plus the 5 seconds of clock difference
+  allowed on either side. A store that returns an error refuses the request.
 - **Webhook de-duplication.** Make each handler safe to repeat on
   `delivery.webhook_id`, or give the receiver a `WebhookStore`.
 
@@ -763,7 +1006,7 @@ struct SharedNonces;
 impl NonceStore for SharedNonces {
     fn check_and_remember<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, BoxError>> {
         Box::pin(async move {
-            // SET {id} 1 NX EX 605; return Ok(true) when the id was already there.
+            // SET {id} 1 NX EX 70; return Ok(true) when the id was already there.
             let _ = id;
             Ok(false)
         })
@@ -816,14 +1059,87 @@ The warning names the lane and error code without logging request bodies or keys
 Automatic stream completion does not log that delivery failure again; failures
 before delivery emit `stream usage was not recorded: <code>` without error text.
 
+### Hosts that freeze after the response
+
+Some hosts stop running your process once a response is complete, between
+invocations or after an idle period: function platforms, and container
+platforms that bill by request. Work still in flight then waits for the next
+request, or is lost with the instance.
+
+- **Usage reported before the response starts is safe.** It rides the
+  response headers and needs no call of its own.
+- **Usage reported after the response has started needs delivering first.**
+  Deliver it as the last step of the response body, so the response is not
+  complete, and the host cannot freeze the process, before the platform has
+  the usage:
+
+```rust,no_run
+use std::convert::Infallible;
+
+use axum::body::Body;
+use farthershore_backend::{Caller, Usage};
+use futures_util::{stream, StreamExt};
+
+async fn complete(fs: Caller) -> Body {
+    let meter = fs.meter_stream();
+    let counting = meter.clone();
+    let words = stream::iter(["Hello", ", ", "world"]).map(move |word| {
+        let _ = counting.add(Usage::meter("model_usage").value("output_tokens", 1));
+        word
+    });
+    // Runs after the last word and before the body ends.
+    let delivered = stream::once(async move {
+        let _ = meter.end().await;
+        ""
+    });
+    Body::from_stream(words.chain(delivered).map(Ok::<_, Infallible>))
+}
+```
+
+- **Do not report from a task that outlives the response** on such a host,
+  and await every `report_background_usage` call before you return.
+- **Replay protection needs a shared `NonceStore`,** as for
+  [replicas](#concurrency-and-deployment): every instance is its own process.
+- **`fs.flush(timeout)` waits for whatever is still being delivered** and
+  leaves the client open for the next invocation. Await it as the last step
+  before you hand the response to the host. It returns `false` if deliveries
+  were still in flight after `timeout`:
+
+```rust,no_run
+use std::time::Duration;
+
+use farthershore_backend::Client;
+
+async fn before_the_invocation_ends(fs: &Client) {
+    if !fs.flush(Duration::from_secs(5)).await {
+        eprintln!("usage was still being delivered");
+    }
+}
+```
+
+- `fs.shutdown()` is for the end of the process, not the end of an
+  invocation.
+
 ## Versioning and support
 
 This crate follows [semantic versioning](https://semver.org). Before 1.0, a
 minor release (0.x) may contain breaking changes; each is listed in
 [CHANGELOG.md](CHANGELOG.md). Fixes go into the latest release only. The
 minimum supported Rust version is 1.89 and is tested in CI; raising it is a
-minor release, noted in the changelog. The error codes and value sets are
+minor release, noted in the changelog. On a Rust older than the newest, let
+Cargo choose dependencies it can build, with `resolver = "3"` in your
+`Cargo.toml`. If a build still asks for a newer Rust because of `parking_lot`,
+run `cargo update tokio --precise 1.54.0`. The error codes and value sets are
 shared with the Node, Go and Python SDKs and change in all four together.
+
+**Other crates in the public API.** Types from these crates appear in this
+crate's signatures, so the major version of each (before 1.0, the minor) is
+part of this crate's own API, and moving to a new one is a breaking release
+here: `http` 1 and `bytes` 1 always; `axum` 0.8, `tower-layer` 0.3,
+`tower-service` 0.3 and `http-body` 1 with the `axum` or `tower` feature;
+`actix-web` 4 with `actix-web`; `reqwest` 0.13 with `reqwest`. Your
+application must use the same versions for the types to match. CI compares
+each change with the last release using `cargo-semver-checks`.
 
 ## Contributing, security and license
 

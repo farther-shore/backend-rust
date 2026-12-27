@@ -62,7 +62,6 @@ async fn a_cold_client_under_load_loads_its_configuration_once() {
         handle.await.unwrap().unwrap();
     }
     assert_eq!(count(&platform, PlatformCall::Configuration), 1);
-    assert_eq!(count(&platform, PlatformCall::Keys), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

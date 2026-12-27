@@ -11,7 +11,7 @@ use crate::usage_totals::MAX_SAFE_INTEGER;
 use crate::vocabulary::{ErrorCode, Transport};
 use crate::{names, wire};
 
-pub(crate) use crate::warning::{safe_warn, Warn};
+pub(crate) use crate::warning::{default_warn, safe_warn, Warn};
 pub(crate) type WarningOutcome = Option<(Warn, String)>;
 type WarningSpawn = Arc<dyn Fn(BoxFuture<'static, WarningOutcome>) + Send + Sync>;
 
@@ -562,7 +562,7 @@ impl Reporter {
             path,
             lane,
             deliver: Arc::new(deliver),
-            warn: Arc::new(|message| log::warn!(target: "farthershore", "{message}")),
+            warn: default_warn(),
             spawn: Arc::new(|future| {
                 tokio::spawn(async move {
                     if let Some((warn, message)) = future.await {
@@ -800,15 +800,15 @@ pub struct StreamMeter {
     reporter: Arc<Reporter>,
     spawn: Spawn,
     warning: Option<&'static str>,
-    state: Arc<Mutex<MeterState>>,
+    pub(crate) state: Arc<Mutex<MeterState>>,
 }
 
 #[derive(Default)]
-struct MeterState {
-    totals: Vec<(String, BTreeMap<String, u64>)>,
+pub(crate) struct MeterState {
+    pub(crate) totals: Vec<(String, BTreeMap<String, u64>)>,
     dims: Option<BTreeMap<String, String>>,
-    units: Option<Units>,
-    outcome: Option<watch::Receiver<Outcome>>,
+    pub(crate) units: Option<Units>,
+    pub(crate) outcome: Option<watch::Receiver<Outcome>>,
 }
 
 impl StreamMeter {

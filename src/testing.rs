@@ -1,9 +1,10 @@
 //! Helpers for testing a backend that uses this SDK.
 //!
 //! A [`Platform`] stands in for Farther Shore, in process and with no
-//! network: it serves the configuration and keys the SDK loads, signs
-//! requests the way the gateway does, and records the usage the backend
-//! reports.
+//! network: it serves the configuration the SDK loads, signs requests and
+//! webhooks the way the platform does, and records the usage the backend
+//! reports. It signs under a root key of its own, which only the clients it
+//! builds trust.
 //!
 //! ```
 //! use farthershore_backend::testing::Platform;
@@ -44,7 +45,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
@@ -53,6 +54,8 @@ use serde_json::{json, Value};
 use crate::background_usage::format_rfc3339;
 use crate::client::ClientBuilder;
 use crate::http_client::{BoxError, HttpClient};
+use crate::signing::issue::{self, Certificate};
+use crate::signing::{self, PlatformRoot, Purpose, SignedDelivery, SignedRequest as Signed};
 use crate::usage::{lock, BoxFuture};
 use crate::vocabulary::{EnvironmentKind, ErrorCode, SubjectKind, WebhookEventType};
 use crate::{names, wire, Client};
@@ -64,19 +67,18 @@ use crate::{names, wire, Client};
 pub enum PlatformCall {
     /// Loading the business's configuration.
     Configuration,
-    /// Loading the keys that sign requests.
-    Keys,
     /// Delivering usage reported after a response started.
     Usage,
-    /// Reporting this process's health.
+    /// Reporting this process's health, or that it serves a declared route.
     Health,
-    /// Loading the webhook signing secrets.
-    WebhookSecrets,
+    /// Reporting that the routes served are not the ones declared.
+    Drift,
 }
 
-/// Where the fake platform serves its keys and receives usage.
-const KEYS_PATH: &str = "/.well-known/jwks.json";
-const USAGE_PATH: &str = "/v1/metering/events";
+/// Where the fake platform receives usage: the address it signs into every
+/// request.
+const USAGE_PATH: &str = "/_fs/usage/reports";
+const REPORT_URL: &str = "https://api.test/_fs/usage/reports";
 
 /// The fake platform's own error codes, which are not the SDK's.
 const PLATFORM_UNAVAILABLE: &str = "unavailable";
@@ -110,23 +112,16 @@ impl PlatformCall {
     fn path(self) -> &'static str {
         match self {
             Self::Configuration => wire::BOOTSTRAP_PATH,
-            Self::Keys => KEYS_PATH,
             Self::Usage => USAGE_PATH,
             Self::Health => wire::HEALTH_PATH,
-            Self::WebhookSecrets => wire::WEBHOOK_SECRETS_PATH,
+            Self::Drift => wire::DRIFT_PATH,
         }
     }
 
     fn of(path: &str) -> Option<Self> {
-        [
-            Self::Configuration,
-            Self::Keys,
-            Self::Usage,
-            Self::Health,
-            Self::WebhookSecrets,
-        ]
-        .into_iter()
-        .find(|call| call.path() == path)
+        [Self::Configuration, Self::Usage, Self::Health, Self::Drift]
+            .into_iter()
+            .find(|call| call.path() == path)
     }
 }
 
@@ -141,8 +136,56 @@ pub const ROUTE_ID: &str = "route_test";
 
 const API_URL: &str = "http://platform.test";
 const JSON: &str = "application/json";
-const KEY_ID: &str = "backendtest-key";
 const POLICY_VERSION: &str = "pv_1";
+const ENVIRONMENT_EPOCH: i64 = 1;
+
+const ROOT_KID: &str = "backendtest-root";
+const REQUEST_KID: &str = "backendtest-request";
+const WEBHOOK_KID: &str = "backendtest-webhook";
+/// A certificate is valid from a minute before it is used until an hour after.
+const CERTIFICATE_LEAD_SECONDS: i64 = 60;
+const CERTIFICATE_LIFETIME_SECONDS: i64 = 60 * 60;
+
+/// The test platform's keys: a root, and the two keys it certifies.
+#[derive(Clone)]
+pub(crate) struct Signer {
+    pub root: [u8; 32],
+    pub request: [u8; 32],
+    pub webhook: [u8; 32],
+}
+
+impl std::fmt::Debug for Signer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Signer")
+    }
+}
+
+impl Signer {
+    /// The certificate for one of the two keys, as sent at `at`.
+    pub(crate) fn certificate(&self, purpose: Purpose, at: i64) -> Certificate<'_> {
+        let (kid, seed) = match purpose {
+            Purpose::Request => (REQUEST_KID, &self.request),
+            Purpose::Webhook => (WEBHOOK_KID, &self.webhook),
+        };
+        let not_before = (at - CERTIFICATE_LEAD_SECONDS).max(0);
+        Certificate {
+            purpose,
+            kid,
+            seed,
+            not_before,
+            not_after: at + CERTIFICATE_LIFETIME_SECONDS,
+            root_kid: ROOT_KID,
+            root_seed: &self.root,
+        }
+    }
+}
+
+fn certificate_header(signer: &Signer, purpose: Purpose, at: i64) -> String {
+    signer
+        .certificate(purpose, at)
+        .header()
+        .expect("the test certificate can be written")
+}
 
 /// Usage the backend delivered after a response had started.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,8 +208,7 @@ pub struct Platform {
 }
 
 struct Inner {
-    seed: [u8; 32],
-    webhook_secret: String,
+    signer: Signer,
     state: Mutex<State>,
 }
 
@@ -176,7 +218,6 @@ struct State {
     failures: Vec<(PlatformCall, usize, StatusCode)>,
     calls: Vec<PlatformCall>,
     latency: Duration,
-    webhook_environments: Option<Vec<Value>>,
     nonces: Vec<(String, String)>,
 }
 
@@ -184,6 +225,10 @@ fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
     getrandom::fill(&mut bytes).expect("the system random source is available");
     bytes
+}
+
+fn unix_now() -> u64 {
+    signing::unix_seconds(SystemTime::now()) as u64
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -203,27 +248,18 @@ impl std::fmt::Debug for Platform {
 }
 
 impl Platform {
-    /// Starts a fake platform with a fresh signing key.
+    /// Starts a fake platform with fresh keys.
     pub fn new() -> Self {
-        let webhook_secret = format!(
-            "fswh_{}",
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, random::<32>())
-        );
         let config = json!({
             "business": { "id": BUSINESS_ID, "slug": "test" },
             "backend": { "id": BACKEND_ID, "slug": "backend", "name": "Backend" },
-            "backendIds": [BACKEND_ID],
             "environments": [production_label()],
             "environment": {
                 "id": null, "kind": "test", "scope": names::SCOPE_ALL,
                 "accepts": accepts(true, json!(names::SCOPE_ALL)),
             },
-            "verification": {
-                "required": true, "jwksUrl": format!("{API_URL}{KEYS_PATH}"),
-                "clockSkewSeconds": 5, "replayWindowSeconds": 300,
-            },
             "metering": {
-                "enabled": true, "endpoint": USAGE_PATH, "credential": SECRET_KEY,
+                "enabled": true, "credential": SECRET_KEY,
                 "allowedMeters": [], "allowedRoutes": [], "perEventMax": 1_000_000_000,
             },
             "transport": { "mode": "direct", "runner": null },
@@ -234,15 +270,17 @@ impl Platform {
         });
         Self {
             inner: Arc::new(Inner {
-                seed: random(),
-                webhook_secret,
+                signer: Signer {
+                    root: random(),
+                    request: random(),
+                    webhook: random(),
+                },
                 state: Mutex::new(State {
                     config,
                     reports: Vec::new(),
                     failures: Vec::new(),
                     calls: Vec::new(),
                     latency: Duration::ZERO,
-                    webhook_environments: None,
                     nonces: Vec::new(),
                 }),
             }),
@@ -263,7 +301,26 @@ impl Platform {
             .secret_key(SECRET_KEY)
             .api_url(API_URL)
             .http_client(self.clone())
+            .trusted_roots(self.trusted_roots())
             .on_warning(|_| {})
+    }
+
+    /// The root this platform signs under. [`client_builder`] sets it. Pass
+    /// it yourself to a [`Webhooks`](crate::webhooks::Webhooks) receiver
+    /// used without a client, or to
+    /// [`verify_webhook`](crate::webhooks::verify_webhook).
+    ///
+    /// [`client_builder`]: Self::client_builder
+    pub fn trusted_roots(&self) -> Vec<PlatformRoot> {
+        vec![PlatformRoot::new(
+            ROOT_KID,
+            issue::public_key(&self.inner.signer.root),
+        )]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn signer(&self) -> &Signer {
+        &self.inner.signer
     }
 
     /// Starts signing a request the way the gateway does. `target` is the
@@ -272,7 +329,7 @@ impl Platform {
     pub fn request(&self, method: Method, target: &str) -> SignedRequest {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         SignedRequest {
-            seed: self.inner.seed,
+            signer: self.inner.signer.clone(),
             method,
             path: path.to_owned(),
             query: query.to_owned(),
@@ -281,12 +338,15 @@ impl Platform {
             signed_body: None,
             claims: None,
             request_id: format!("req_{}", hex(&random::<12>())),
+            sent_as: None,
             route_id: ROUTE_ID.to_owned(),
             business_id: BUSINESS_ID.to_owned(),
             backend_id: BACKEND_ID.to_owned(),
             policy_version: POLICY_VERSION.to_owned(),
             environment_id: None,
-            key_id: KEY_ID.to_owned(),
+            environment_epoch: ENVIRONMENT_EPOCH,
+            report_url: REPORT_URL.to_owned(),
+            secret_key: SECRET_KEY.to_owned(),
             at: SystemTime::now(),
         }
     }
@@ -357,24 +417,41 @@ impl Platform {
         });
     }
 
-    /// Limits the webhook endpoint to these environments (`None` is
-    /// production). By default it covers every environment in the
-    /// configuration.
-    pub fn set_webhook_environments(&self, environment_ids: &[Option<&str>]) {
-        lock(&self.inner.state).webhook_environments =
-            Some(environment_ids.iter().map(|id| json!(id)).collect());
-    }
-
-    /// The signing secret this platform's webhook endpoint uses.
-    pub fn webhook_secret(&self) -> &str {
-        &self.inner.webhook_secret
-    }
-
-    /// Starts a webhook delivery signed with this platform's webhook secret.
+    /// Starts a webhook delivery signed the way the platform signs one. By
+    /// default it is a production event of this platform's business.
+    ///
+    /// ```
+    /// use bytes::Bytes;
+    /// use farthershore_backend::testing::{Platform, SECRET_KEY};
+    /// use farthershore_backend::webhooks::{WebhookEventType, Webhooks};
+    /// use serde_json::json;
+    ///
+    /// # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+    /// let platform = Platform::new();
+    /// let receiver = Webhooks::new()
+    ///     .secret_key(SECRET_KEY)
+    ///     .trusted_roots(platform.trusted_roots())
+    ///     .on(WebhookEventType::SubscriptionCreated, |_event, _delivery| async { Ok(()) });
+    ///
+    /// let delivery = platform
+    ///     .webhook(WebhookEventType::SubscriptionCreated, json!({ "subscriptionId": "sub_1" }))
+    ///     .sign();
+    /// let response = receiver.handle(&delivery.headers, Bytes::from(delivery.body)).await;
+    /// assert_eq!(response.status, farthershore_backend::StatusCode::OK);
+    /// # });
+    /// ```
     pub fn webhook(&self, event_type: WebhookEventType, data: Value) -> WebhookBuilder {
-        webhook(event_type, data)
-            .secret(&self.inner.webhook_secret)
-            .business_id(BUSINESS_ID)
+        WebhookBuilder {
+            signer: self.inner.signer.clone(),
+            secret_key: SECRET_KEY.to_owned(),
+            event_type: event_type.as_str().to_owned(),
+            data,
+            id: format!("test_{}", hex(&random::<12>())),
+            business_id: BUSINESS_ID.to_owned(),
+            environment: production_label(),
+            created_at: None,
+            timestamp: None,
+        }
     }
 
     fn respond(&self, request: &Request<Bytes>) -> (StatusCode, Value) {
@@ -403,39 +480,15 @@ impl Platform {
                 json!({ "error": { "code": PLATFORM_NOT_FOUND } }),
             );
         };
-        if !authorized && call != PlatformCall::Keys {
+        if !authorized {
             return (
                 StatusCode::UNAUTHORIZED,
                 json!({ "error": { "code": ErrorCode::InvalidToken.as_str(), "message": "unknown secret key" } }),
             );
         }
         match call {
-            PlatformCall::Configuration => (StatusCode::OK, state.config.clone()),
-            PlatformCall::Keys => (
-                StatusCode::OK,
-                json!({ "keys": [{
-                    "kty": "OKP", "crv": "Ed25519", "kid": KEY_ID,
-                    "x": wire::public_key_base64url(&self.inner.seed),
-                }] }),
-            ),
-            PlatformCall::Health => (StatusCode::OK, json!({ "ok": true })),
-            PlatformCall::WebhookSecrets => {
-                // Like the platform, the endpoint covers every environment
-                // the business has.
-                let environments = state.webhook_environments.clone().unwrap_or_else(|| {
-                    state.config["environments"]
-                        .as_array()
-                        .map(|labels| labels.iter().map(|label| label["id"].clone()).collect())
-                        .unwrap_or_default()
-                });
-                (
-                    StatusCode::OK,
-                    json!({
-                        "secrets": [{ "secret": self.inner.webhook_secret, "scope": names::SCOPE_ALL, "environmentIds": environments }],
-                        "refreshAfterSeconds": 300,
-                    }),
-                )
-            }
+            PlatformCall::Configuration => configuration(&state.config, request.body()),
+            PlatformCall::Health | PlatformCall::Drift => (StatusCode::OK, json!({ "ok": true })),
             PlatformCall::Usage => {
                 let body = request.body();
                 let signature = request
@@ -499,6 +552,42 @@ impl Platform {
     }
 }
 
+/// The configuration for a client, narrowed to the one environment it asked
+/// for when it named its exact deployment. This platform has one backend,
+/// which answers to any name.
+fn configuration(config: &Value, request: &[u8]) -> (StatusCode, Value) {
+    let mut config = config.clone();
+    let request: Value = serde_json::from_slice(request).unwrap_or_default();
+    let Some(wanted) = request["target"]["environment"].as_str() else {
+        return (StatusCode::OK, config);
+    };
+    let label = config["environments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|label| match label["id"].as_str() {
+            None => wanted == EnvironmentKind::Production.as_str(),
+            Some(id) => id == wanted || label["slug"] == wanted || label["name"] == wanted,
+        })
+        .cloned();
+    let Some(label) = label else {
+        return (
+            StatusCode::NOT_FOUND,
+            json!({ "error": { "code": ErrorCode::EnvironmentUnknown.as_str() } }),
+        );
+    };
+    let environment = &mut config["environment"];
+    if environment["epoch"].is_null() {
+        environment["epoch"] = ENVIRONMENT_EPOCH.into();
+    }
+    environment["accepts"] = match label["id"].as_str() {
+        None => accepts(true, json!([])),
+        Some(id) => accepts(false, json!([id])),
+    };
+    environment["id"] = label["id"].clone();
+    (StatusCode::OK, config)
+}
+
 fn usage_of(payload: &Value) -> BTreeMap<String, BTreeMap<String, u64>> {
     payload["measurements"]
         .as_array()
@@ -550,7 +639,7 @@ pub fn header_usage(headers: &HeaderMap) -> Option<BTreeMap<String, BTreeMap<Str
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct SignedRequest {
-    seed: [u8; 32],
+    signer: Signer,
     method: Method,
     path: String,
     query: String,
@@ -559,12 +648,15 @@ pub struct SignedRequest {
     signed_body: Option<Vec<u8>>,
     claims: Option<Value>,
     request_id: String,
+    sent_as: Option<String>,
     route_id: String,
     business_id: String,
     backend_id: String,
     policy_version: String,
     environment_id: Option<String>,
-    key_id: String,
+    environment_epoch: i64,
+    report_url: String,
+    secret_key: String,
     at: SystemTime,
 }
 
@@ -646,6 +738,14 @@ impl SignedRequest {
         self
     }
 
+    /// Sends the request with another request id than the one that is
+    /// signed, so its headers are well formed but its signature does not
+    /// verify.
+    pub fn sent_as(mut self, request_id: &str) -> Self {
+        self.sent_as = Some(request_id.to_owned());
+        self
+    }
+
     /// Signs for a route other than [`ROUTE_ID`].
     pub fn route(mut self, id: &str) -> Self {
         self.route_id = id.to_owned();
@@ -678,9 +778,23 @@ impl SignedRequest {
         self
     }
 
-    /// Names another signing key id.
-    pub fn key_id(mut self, id: &str) -> Self {
-        self.key_id = id.to_owned();
+    /// Signs for another version of the environment, such as one that was
+    /// deleted and created again. The default is 1.
+    pub fn environment_epoch(mut self, epoch: i64) -> Self {
+        self.environment_epoch = epoch;
+        self
+    }
+
+    /// Signs another address for usage reported after the response.
+    pub fn report_url(mut self, url: &str) -> Self {
+        self.report_url = url.to_owned();
+        self
+    }
+
+    /// Signs for a deployment that holds another secret key than
+    /// [`SECRET_KEY`].
+    pub fn secret_key(mut self, key: &str) -> Self {
+        self.secret_key = key.to_owned();
         self
     }
 
@@ -700,39 +814,52 @@ impl SignedRequest {
             .as_ref()
             .map(wire::encode_context)
             .unwrap_or_default();
-        let timestamp = self
-            .at
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs() as i64);
+        let timestamp = signing::unix_seconds(self.at);
         // Production is signed as an empty environment id, and the header is
         // still sent.
         let environment = self.environment_id.clone().unwrap_or_default();
-        let signature = wire::sign(
-            &wire::canonical_string(&wire::SigningInput {
-                method: self.method.as_str(),
-                path: &self.path,
-                query: &self.query,
-                body_hash: &body_hash,
-                request_id: &self.request_id,
-                timestamp,
-                business_id: &self.business_id,
-                backend_id: &self.backend_id,
-                route_id: &self.route_id,
-                policy_version: &self.policy_version,
-                context_hash: &wire::sha256_hex(context.as_bytes()),
-                environment_id: &environment,
-            }),
-            &self.seed,
-        );
+        let key_ids = [signing::key_id(&self.secret_key)];
+        let canonical = Signed {
+            method: self.method.as_str(),
+            path: &self.path,
+            query: &self.query,
+            body_hash: &body_hash,
+            request_id: &self.request_id,
+            timestamp,
+            business_id: &self.business_id,
+            backend_id: &self.backend_id,
+            environment_id: &environment,
+            environment_epoch: self.environment_epoch,
+            route_id: &self.route_id,
+            policy_version: &self.policy_version,
+            context_hash: &wire::sha256_hex(context.as_bytes()),
+            key_ids: &key_ids,
+            report_url: &self.report_url,
+        }
+        .canonical(REQUEST_KID)
+        .expect("the gateway could sign this request");
+        let certificate = certificate_header(&self.signer, Purpose::Request, timestamp);
         let mut headers = HeaderMap::new();
         let mut set = |name: &'static str, value: &str| {
             let value =
                 HeaderValue::from_str(value).expect("signed header values are visible ASCII");
             headers.insert(HeaderName::from_static(name), value);
         };
-        set(names::HEADER_SIGNATURE, &signature);
-        set(names::HEADER_KEY_ID, &self.key_id);
-        set(names::HEADER_REQUEST_ID, &self.request_id);
+        set(
+            names::HEADER_SIGNATURE,
+            &issue::sign(&canonical, &self.signer.request),
+        );
+        set(names::HEADER_CERTIFICATE, &certificate);
+        set(names::HEADER_KEY_IDS, &key_ids.join(","));
+        set(
+            names::HEADER_ENVIRONMENT_EPOCH,
+            &self.environment_epoch.to_string(),
+        );
+        set(names::HEADER_REPORT_URL, &self.report_url);
+        set(
+            names::HEADER_REQUEST_ID,
+            self.sent_as.as_deref().unwrap_or(&self.request_id),
+        );
         set(names::HEADER_TIMESTAMP, &timestamp.to_string());
         set(names::HEADER_BUSINESS_ID, &self.business_id);
         set(names::HEADER_BACKEND_ID, &self.backend_id);
@@ -758,48 +885,12 @@ fn signed_body_hash(content_type: &str, body: &[u8]) -> String {
     wire::sha256_hex(body)
 }
 
-/// Starts a webhook delivery to sign the way the platform does, so you can
-/// test a receiver without the platform.
-///
-/// ```
-/// use bytes::Bytes;
-/// use farthershore_backend::testing::webhook;
-/// use farthershore_backend::webhooks::{WebhookEventType, Webhooks};
-/// use serde_json::json;
-///
-/// # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-/// // A fake secret for the test; use your endpoint's real one in production.
-/// let secret = "fswh_dGVzdA==";
-/// let receiver = Webhooks::new()
-///     .secret(secret)
-///     .on(WebhookEventType::SubscriptionCreated, |_event, _delivery| async { Ok(()) });
-///
-/// let delivery = webhook(WebhookEventType::SubscriptionCreated, json!({ "subscriptionId": "sub_1" }))
-///     .secret(secret)
-///     .sign();
-/// let response = receiver.handle(&delivery.headers, Bytes::from(delivery.body)).await;
-/// assert_eq!(response.status, farthershore_backend::StatusCode::OK);
-/// # });
-/// ```
-pub fn webhook(event_type: WebhookEventType, data: Value) -> WebhookBuilder {
-    WebhookBuilder {
-        secrets: Vec::new(),
-        event_type: event_type.as_str().to_owned(),
-        data,
-        id: format!("test_{}", hex(&random::<12>())),
-        business_id: BUSINESS_ID.to_owned(),
-        environment: production_label(),
-        created_at: None,
-        timestamp: None,
-    }
-}
-
-/// A webhook delivery being signed. Create one with [`webhook`] or
-/// [`Platform::webhook`].
+/// A webhook delivery being signed. Create one with [`Platform::webhook`].
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct WebhookBuilder {
-    secrets: Vec<String>,
+    signer: Signer,
+    secret_key: String,
     event_type: String,
     data: Value,
     id: String,
@@ -810,10 +901,10 @@ pub struct WebhookBuilder {
 }
 
 impl WebhookBuilder {
-    /// Signs with this secret. Add several to model the two signatures sent
-    /// during a secret rotation.
-    pub fn secret(mut self, secret: &str) -> Self {
-        self.secrets.push(secret.to_owned());
+    /// Signs for a deployment that holds another secret key than
+    /// [`SECRET_KEY`].
+    pub fn secret_key(mut self, key: &str) -> Self {
+        self.secret_key = key.to_owned();
         self
     }
 
@@ -861,23 +952,51 @@ impl WebhookBuilder {
 
     /// Builds the body and the signature headers.
     pub fn sign(self) -> SignedWebhook {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO);
+        let created_at = self
+            .created_at
+            .clone()
+            .unwrap_or_else(|| format_rfc3339(Duration::from_secs(unix_now())));
         let body = json!({
             "id": self.id,
             "type": self.event_type,
-            "createdAt": self.created_at.unwrap_or_else(|| format_rfc3339(Duration::from_secs(now.as_secs()))),
+            "createdAt": created_at,
             "businessId": self.business_id,
             "environmentId": self.environment["id"],
             "environment": self.environment,
             "data": self.data,
         })
         .to_string();
-        let timestamp = self.timestamp.unwrap_or(now.as_secs());
-        let secrets: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
-        let signature =
-            crate::webhooks::signature_header(&secrets, &self.id, timestamp, body.as_bytes());
+        self.signed(body)
+    }
+
+    /// Signs this body as it is, to model an envelope the platform would not
+    /// send. The signature names what the body says.
+    #[cfg(test)]
+    pub(crate) fn sign_body(mut self, body: &str) -> SignedWebhook {
+        let envelope: Value = serde_json::from_str(body).unwrap_or_default();
+        let text = |key: &str| envelope[key].as_str().unwrap_or_default().to_owned();
+        self.business_id = text("businessId");
+        self.event_type = text("type");
+        self.environment["id"] = envelope["environmentId"].clone();
+        self.signed(body.to_owned())
+    }
+
+    fn signed(self, body: String) -> SignedWebhook {
+        let timestamp = self.timestamp.unwrap_or_else(unix_now);
+        let key_ids = [signing::key_id(&self.secret_key)];
+        let canonical = SignedDelivery {
+            webhook_id: &self.id,
+            timestamp: timestamp as i64,
+            business_id: &self.business_id,
+            environment_id: self.environment["id"].as_str().unwrap_or_default(),
+            event_type: &self.event_type,
+            body_hash: &wire::sha256_hex(body.as_bytes()),
+            key_ids: &key_ids,
+        }
+        .canonical(WEBHOOK_KID)
+        .expect("the platform could sign this delivery");
+        let signature = issue::sign(&canonical, &self.signer.webhook);
+        let certificate = certificate_header(&self.signer, Purpose::Webhook, timestamp as i64);
         let mut headers = HeaderMap::new();
         for (name, value) in [
             (http::header::CONTENT_TYPE, JSON.to_owned()),
@@ -892,6 +1011,14 @@ impl WebhookBuilder {
             (
                 HeaderName::from_static(names::HEADER_WEBHOOK_SIGNATURE),
                 signature,
+            ),
+            (
+                HeaderName::from_static(names::HEADER_CERTIFICATE),
+                certificate,
+            ),
+            (
+                HeaderName::from_static(names::HEADER_KEY_IDS),
+                key_ids.join(","),
             ),
             (
                 HeaderName::from_static(names::HEADER_WEBHOOK_EVENT),

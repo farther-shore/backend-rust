@@ -84,7 +84,7 @@ pub(crate) fn age(clock: &Clock, since: SystemTime) -> Duration {
     clock().duration_since(since).unwrap_or(Duration::ZERO)
 }
 
-/// The SDK's calls to the Farther Shore API: each carries its own deadline
+/// The SDK's calls to the Farther Shore API: each has a deadline
 /// and a bounded response.
 #[derive(Clone)]
 pub(crate) struct Api {
@@ -97,13 +97,20 @@ impl Api {
         request: Request<Bytes>,
         deadline: Duration,
     ) -> Result<Response<Bytes>, String> {
-        match tokio::time::timeout(deadline, self.http.send(request)).await {
-            Err(_) => Err(format!("no response within {}s", deadline.as_secs())),
-            Ok(Err(error)) => Err(error.to_string()),
-            Ok(Ok(response)) if response.body().len() > MAX_RESPONSE_BYTES => {
+        tokio::time::timeout(deadline, self.send(request))
+            .await
+            .unwrap_or_else(|_| Err(format!("no response within {}s", deadline.as_secs())))
+    }
+
+    /// [`exchange`](Self::exchange) for a caller that keeps the deadline
+    /// itself.
+    pub(crate) async fn send(&self, request: Request<Bytes>) -> Result<Response<Bytes>, String> {
+        match self.http.send(request).await {
+            Err(error) => Err(error.to_string()),
+            Ok(response) if response.body().len() > MAX_RESPONSE_BYTES => {
                 Err(format!("response body exceeded {MAX_RESPONSE_BYTES} bytes"))
             }
-            Ok(Ok(response)) => Ok(response),
+            Ok(response) => Ok(response),
         }
     }
 

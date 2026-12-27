@@ -5,7 +5,7 @@
 #![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,6 +13,62 @@ use farthershore_backend::testing::{header_usage, Platform};
 use farthershore_backend::webhooks::{WebhookEventType, Webhooks};
 use farthershore_backend::{Caller, Client, Context, Error, Method, Usage, MAX_BODY_BYTES};
 use serde_json::{json, Value};
+
+/// What an integration logs for a request with nothing but a signature.
+const REFUSED: &str = "[farthershore] request rejected (malformed_signature): request is missing one or more required x-fs-* headers";
+
+/// A client whose warnings are kept.
+fn logged(platform: &Platform) -> (Client, Arc<Mutex<Vec<String>>>) {
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&warnings);
+    let fs = platform
+        .client_builder()
+        .on_warning(move |message| sink.lock().unwrap().push(message.to_owned()))
+        .build()
+        .unwrap();
+    (fs, warnings)
+}
+
+/// A client for a backend whose origin is `<host>/api`.
+fn under_base_path(platform: &Platform, handled: &Arc<AtomicUsize>) -> Client {
+    let counter = Arc::clone(handled);
+    let webhooks = Webhooks::new().on(WebhookEventType::PaymentFailed, move |_, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async { Ok(()) }
+    });
+    platform
+        .client_builder()
+        .base_path("/api")
+        .webhooks(webhooks)
+        .build()
+        .unwrap()
+}
+
+/// The gateway signs `/v1/whoami` and delivers it, and webhooks, under `/api`.
+async fn check_base_path(platform: &Platform, url: &str, handled: &AtomicUsize) {
+    let client = reqwest::Client::new();
+    let headers = platform
+        .request(Method::POST, "/v1/whoami")
+        .member("org_9", "mem_1", &[])
+        .sign();
+    let request = client.post(format!("{url}/api/v1/whoami")).headers(headers);
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "org_9");
+
+    let delivery = platform
+        .webhook(
+            WebhookEventType::PaymentFailed,
+            json!({ "invoiceId": "in_1" }),
+        )
+        .sign();
+    let request = client
+        .post(format!("{url}/api/_fs/webhooks"))
+        .headers(delivery.headers)
+        .body(delivery.body);
+    assert_eq!(request.send().await.unwrap().status(), 200);
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+}
 
 mod axum_integration {
     use super::*;
@@ -149,13 +205,14 @@ mod axum_integration {
         use tower::ServiceExt;
 
         let platform = Platform::new();
+        let (fs, warnings) = logged(&platform);
         let app = Router::new()
             .route("/echo", post(|_fs: Context| async {}))
-            .layer(FartherShoreLayer::new(platform.client()));
+            .layer(FartherShoreLayer::new(fs));
         // Were the body considered first, its declared length would be
         // refused as too large.
         let request = ::axum::http::Request::post("/echo")
-            .header("x-fs-signature", "x")
+            .header("x-fs-signature-v2", "x")
             .header("content-type", "application/json")
             .header("content-length", MAX_BODY_BYTES + 1)
             .body(Body::empty())
@@ -167,6 +224,7 @@ mod axum_integration {
             .unwrap();
         assert_eq!(body, r#"{"error":"malformed_signature"}"#);
         assert!(platform.calls().is_empty());
+        assert_eq!(*warnings.lock().unwrap(), [REFUSED]);
     }
 
     #[tokio::test]
@@ -256,6 +314,141 @@ mod axum_integration {
         let reports = platform.reports();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].usage["tokens"]["output_tokens"], 6);
+    }
+
+    #[tokio::test]
+    async fn a_backend_served_under_a_base_path() {
+        let platform = Platform::new();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let fs = super::under_base_path(&platform, &handled);
+        let app = Router::new()
+            .route("/api/v1/whoami", post(whoami))
+            .layer(FartherShoreLayer::new(fs));
+        super::check_base_path(&platform, &serve(app).await, &handled).await;
+    }
+
+    /// A client that counts the `payment.failed` webhooks it handles.
+    fn counting(platform: &Platform, handled: &Arc<AtomicUsize>) -> Client {
+        let counter = Arc::clone(handled);
+        let webhooks = Webhooks::new().on(WebhookEventType::PaymentFailed, move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        });
+        platform
+            .client_builder()
+            .webhooks(webhooks)
+            .build()
+            .unwrap()
+    }
+
+    async fn deliver(platform: &Platform, url: &str) -> reqwest::StatusCode {
+        let delivery = platform
+            .webhook(
+                WebhookEventType::PaymentFailed,
+                json!({ "invoiceId": "in_1" }),
+            )
+            .sign();
+        let request = reqwest::Client::new()
+            .post(format!("{url}/_fs/webhooks"))
+            .headers(delivery.headers)
+            .body(delivery.body);
+        request.send().await.unwrap().status()
+    }
+
+    /// The app declares no webhook route: the layer answers from the
+    /// router's fallback, which `Router::layer` wraps.
+    #[tokio::test]
+    async fn a_layer_around_the_whole_router_receives_webhooks_with_no_route() {
+        let platform = Platform::new();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let fs = counting(&platform, &handled);
+        let health = Router::new().route("/healthz", get(|| async { "ok" }));
+        let api = Router::new().route("/v1/whoami", get(whoami));
+
+        let app = Router::new()
+            .merge(health)
+            .merge(api)
+            .layer(FartherShoreLayer::new(fs));
+        assert_eq!(deliver(&platform, &serve(app).await).await, 200);
+        assert_eq!(handled.load(Ordering::SeqCst), 1);
+    }
+
+    /// Merging keeps the fallback of the router merged last, so a layered
+    /// router receives webhooks only when it is that one.
+    #[tokio::test]
+    async fn a_layered_router_receives_webhooks_only_when_merged_last() {
+        let platform = Platform::new();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let fs = counting(&platform, &handled);
+        let health = || Router::new().route("/healthz", get(|| async { "ok" }));
+        let api = || {
+            Router::new()
+                .route("/v1/whoami", get(whoami))
+                .layer(FartherShoreLayer::new(fs.clone()))
+        };
+
+        let merged_last = Router::new().merge(health()).merge(api());
+        let url = serve(merged_last).await;
+        assert_eq!(deliver(&platform, &url).await, 200);
+        let open = reqwest::get(format!("{url}/healthz")).await.unwrap();
+        assert_eq!(open.status(), 200);
+
+        let merged_first = api().merge(health());
+        assert_eq!(deliver(&platform, &serve(merged_first).await).await, 404);
+        assert_eq!(handled.load(Ordering::SeqCst), 1);
+    }
+
+    /// The mounts the README warns about: the layer never sees the webhook
+    /// path, so the platform's deliveries are answered 404.
+    #[tokio::test]
+    async fn a_route_layer_or_a_nested_layer_does_not_receive_webhooks() {
+        let platform = Platform::new();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let fs = counting(&platform, &handled);
+
+        let route_layer = Router::new()
+            .route("/v1/whoami", get(whoami))
+            .route_layer(FartherShoreLayer::new(fs.clone()));
+        assert_eq!(deliver(&platform, &serve(route_layer).await).await, 404);
+
+        let api = Router::new()
+            .route("/whoami", get(whoami))
+            .layer(FartherShoreLayer::new(fs));
+        let nested = Router::new().nest("/v1", api);
+        assert_eq!(deliver(&platform, &serve(nested).await).await, 404);
+        assert_eq!(handled.load(Ordering::SeqCst), 0);
+    }
+
+    async fn who(caller: Option<Caller>, context: Option<Context>) -> String {
+        let org = caller.map(|fs| fs.org_id().to_owned());
+        format!("{org:?} {}", context.is_some())
+    }
+
+    #[tokio::test]
+    async fn an_optional_extractor_is_none_instead_of_a_refusal() {
+        let platform = Platform::new();
+        let inside = Router::new()
+            .route("/in", get(who))
+            .layer(FartherShoreLayer::new(platform.client()));
+        let url = serve(inside.merge(Router::new().route("/out", get(who)))).await;
+        let client = reqwest::Client::new();
+
+        let member = platform
+            .request(Method::GET, "/in")
+            .member("org_9", "mem_1", &[])
+            .sign();
+        let request = client.get(format!("{url}/in")).headers(member);
+        let answer = request.send().await.unwrap().text().await.unwrap();
+        assert_eq!(answer, r#"Some("org_9") true"#);
+
+        let anonymous = platform.request(Method::GET, "/in").sign();
+        let request = client.get(format!("{url}/in")).headers(anonymous);
+        let answer = request.send().await.unwrap().text().await.unwrap();
+        assert_eq!(answer, "None true");
+
+        let outside = reqwest::get(format!("{url}/out")).await.unwrap();
+        assert_eq!(outside.status(), 200);
+        assert_eq!(outside.text().await.unwrap(), "None false");
     }
 
     #[tokio::test]
@@ -579,22 +772,19 @@ mod actix_integration {
         use actix_web::test::{call_service, init_service, read_body, TestRequest};
 
         let platform = Platform::new();
-        let app = init_service(
-            App::new().service(
-                web::scope("")
-                    .wrap(FartherShore::new(platform.client()))
-                    .route(
-                        "/echo",
-                        web::post().to(|_fs: Context| async { HttpResponse::Ok().finish() }),
-                    ),
+        let (fs, warnings) = logged(&platform);
+        let app = init_service(App::new().service(
+            web::scope("").wrap(FartherShore::new(fs)).route(
+                "/echo",
+                web::post().to(|_fs: Context| async { HttpResponse::Ok().finish() }),
             ),
-        )
+        ))
         .await;
         // Were the body considered first, its declared length would be
         // refused as too large.
         let request = TestRequest::post()
             .uri("/echo")
-            .insert_header(("x-fs-signature", "x"))
+            .insert_header(("x-fs-signature-v2", "x"))
             .insert_header(("content-type", "application/json"))
             .insert_header(("content-length", (MAX_BODY_BYTES + 1).to_string()))
             .to_request();
@@ -605,6 +795,26 @@ mod actix_integration {
             r#"{"error":"malformed_signature"}"#
         );
         assert!(platform.calls().is_empty());
+        assert_eq!(*warnings.lock().unwrap(), [REFUSED]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backend_served_under_a_base_path() {
+        let platform = Platform::new();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let fs = super::under_base_path(&platform, &handled);
+        let url = serve(move |config| {
+            config.service(
+                web::scope("/api")
+                    .wrap(FartherShore::new(fs.clone()))
+                    .route(
+                        "/v1/whoami",
+                        web::post().to(|fs: Caller| async move { fs.org_id().to_owned() }),
+                    ),
+            );
+        })
+        .await;
+        super::check_base_path(&platform, &url, &handled).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -671,5 +881,161 @@ mod actix_integration {
         assert_eq!(usage["tokens"]["output_tokens"], 4);
         fs.shutdown().await;
         assert!(platform.reports().is_empty());
+    }
+}
+
+/// A handler that fails before it answers gave the caller no result, so the
+/// usage it had reported is not billed: not on the response, not afterwards.
+mod usage_on_failure {
+    use super::*;
+
+    fn job() -> Usage {
+        Usage::meter("jobs").value("jobs", 1)
+    }
+
+    async fn report_everything(fs: &Context) {
+        fs.report(job()).await.unwrap();
+        fs.meter_stream()
+            .add(Usage::meter("tokens").value("output_tokens", 9))
+            .unwrap();
+    }
+
+    async fn settled(fs: &Client) {
+        tokio::time::timeout(Duration::from_secs(10), fs.shutdown())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_error_from_a_tower_service_drops_the_usage() {
+        use farthershore_backend::tower::{FartherShoreLayer, RequestBody};
+        use http_body_util::Full;
+        use tower::{Layer, ServiceExt};
+
+        let platform = Platform::new();
+        let fs = platform.client();
+        let service = FartherShoreLayer::new(fs.clone()).layer(tower::service_fn(
+            |request: http::Request<RequestBody<Full<Bytes>>>| async move {
+                let context = request.extensions().get::<Context>().cloned().unwrap();
+                report_everything(&context).await;
+                Err::<http::Response<Full<Bytes>>, _>(std::io::Error::other("the database is down"))
+            },
+        ));
+        let mut request = http::Request::new(Full::new(Bytes::new()));
+        *request.uri_mut() = "/v1/widgets".parse().unwrap();
+        *request.headers_mut() = platform
+            .request(Method::GET, "/v1/widgets")
+            .member("org_1", "mem_1", &[])
+            .sign();
+        assert!(service.oneshot(request).await.is_err());
+        settled(&fs).await;
+        assert!(platform.reports().is_empty(), "{:?}", platform.reports());
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_an_axum_handler_drops_the_usage() {
+        use ::axum::routing::get;
+        use farthershore_backend::axum::FartherShoreLayer;
+
+        let platform = Platform::new();
+        let fs = platform.client();
+        let app = ::axum::Router::new()
+            .route(
+                "/v1/widgets",
+                get(|fs: Context| async move {
+                    report_everything(&fs).await;
+                    if fs.request_id().len() < usize::MAX {
+                        panic!("bug in the handler");
+                    }
+                    "unreachable"
+                }),
+            )
+            .layer(FartherShoreLayer::new(fs.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { ::axum::serve(listener, app).await });
+        let headers = platform
+            .request(Method::GET, "/v1/widgets")
+            .member("org_1", "mem_1", &[])
+            .sign();
+        let answer = reqwest::Client::new()
+            .get(format!("{url}/v1/widgets"))
+            .headers(headers)
+            .send()
+            .await;
+        assert!(answer.is_err(), "the connection closes without an answer");
+        settled(&fs).await;
+        assert!(platform.reports().is_empty(), "{:?}", platform.reports());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_actix_error_answered_as_a_5xx_drops_the_usage_and_others_keep_it() {
+        use actix_web::{web, App, HttpResponse, HttpServer};
+        use farthershore_backend::actix::FartherShore;
+
+        let platform = Platform::new();
+        let fs = platform.client();
+        let client = fs.clone();
+        let server = HttpServer::new(move || {
+            App::new()
+                .wrap(FartherShore::new(client.clone()))
+                .route(
+                    "/broken",
+                    web::get().to(|fs: Context| async move {
+                        report_everything(&fs).await;
+                        Err::<HttpResponse, _>(actix_web::error::ErrorInternalServerError("down"))
+                    }),
+                )
+                .route(
+                    "/refused",
+                    web::get().to(|fs: Caller| async move {
+                        fs.report(job()).await.unwrap();
+                        fs.require_permission("never:granted")?;
+                        Ok::<_, Error>(HttpResponse::Ok().finish())
+                    }),
+                )
+                .route(
+                    "/missing",
+                    web::get().to(|fs: Context| async move {
+                        fs.report(job()).await.unwrap();
+                        Err::<HttpResponse, _>(actix_web::error::ErrorNotFound("no such widget"))
+                    }),
+                )
+                .route(
+                    "/chosen",
+                    web::get().to(|fs: Context| async move {
+                        fs.report(job()).await.unwrap();
+                        HttpResponse::ServiceUnavailable().finish()
+                    }),
+                )
+        })
+        .workers(1)
+        .disable_signals()
+        .bind(("127.0.0.1", 0))
+        .unwrap();
+        let url = format!("http://{}", server.addrs()[0]);
+        tokio::spawn(server.run());
+
+        for (path, status, billed) in [
+            ("/broken", 500, false),
+            ("/refused", 403, true),
+            ("/missing", 404, true),
+            ("/chosen", 503, true),
+        ] {
+            let headers = platform
+                .request(Method::GET, path)
+                .member("org_1", "mem_1", &[])
+                .sign();
+            let response = reqwest::Client::new()
+                .get(format!("{url}{path}"))
+                .headers(headers)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{path}");
+            assert_eq!(header_usage(response.headers()).is_some(), billed, "{path}");
+        }
+        settled(&fs).await;
+        assert!(platform.reports().is_empty(), "{:?}", platform.reports());
     }
 }

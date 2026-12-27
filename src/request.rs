@@ -69,7 +69,10 @@ pub(crate) struct Extracted {
     pub path: String,
     pub raw_query: String,
     pub signature: String,
-    pub kid: String,
+    pub certificate: String,
+    pub key_ids: String,
+    pub environment_epoch: String,
+    pub report_url: String,
     pub request_id: String,
     pub timestamp: String,
     pub business_id: String,
@@ -81,6 +84,8 @@ pub(crate) struct Extracted {
     pub context: String,
     pub body_hash: Result<String, Error>,
     pub response: Option<ResponseLane>,
+    /// The signature over these headers is already proven.
+    pub proven: bool,
 }
 
 impl Extracted {
@@ -90,6 +95,9 @@ impl Extracted {
         let body_hash = match request.body {
             _ if signature.is_empty() => Ok(String::new()),
             IncomingBody::Exempt => Ok(wire::STREAMING_BODY_HASH.to_owned()),
+            IncomingBody::Bytes(body) if missing_bytes(request.headers, body) > 0 => {
+                Err(body_already_read(missing_bytes(request.headers, body)))
+            }
             IncomingBody::Bytes([]) => Ok(wire::EMPTY_BODY_SHA256.to_owned()),
             IncomingBody::Bytes(body) if body.len() > wire::MAX_BODY_BYTES => Err(body_too_large()),
             IncomingBody::Bytes(body) => Ok(wire::sha256_hex(body)),
@@ -99,7 +107,10 @@ impl Extracted {
             path: request.path.to_owned(),
             raw_query: request.raw_query.to_owned(),
             signature,
-            kid: header(names::HEADER_KEY_ID).unwrap_or_default(),
+            certificate: header(names::HEADER_CERTIFICATE).unwrap_or_default(),
+            key_ids: header(names::HEADER_KEY_IDS).unwrap_or_default(),
+            environment_epoch: header(names::HEADER_ENVIRONMENT_EPOCH).unwrap_or_default(),
+            report_url: header(names::HEADER_REPORT_URL).unwrap_or_default(),
             request_id: header(names::HEADER_REQUEST_ID).unwrap_or_default(),
             timestamp: header(names::HEADER_TIMESTAMP).unwrap_or_default(),
             business_id: header(names::HEADER_BUSINESS_ID).unwrap_or_default(),
@@ -111,8 +122,56 @@ impl Extracted {
             context: header(names::HEADER_CONTEXT).unwrap_or_default(),
             body_hash,
             response: request.response,
+            proven: false,
         }
     }
+
+    /// Everything the signature covers, as received.
+    pub(crate) fn signed(&self) -> Vec<Option<String>> {
+        let sent = |value: &str| Some(value.to_owned());
+        vec![
+            sent(&self.method),
+            sent(&self.path),
+            sent(&self.raw_query),
+            sent(&self.signature),
+            sent(&self.certificate),
+            sent(&self.key_ids),
+            sent(&self.environment_epoch),
+            sent(&self.report_url),
+            sent(&self.request_id),
+            sent(&self.timestamp),
+            sent(&self.business_id),
+            sent(&self.backend_id),
+            self.environment.clone(),
+            sent(&self.route_id),
+            self.policy_version.clone(),
+            sent(&self.signed_body_hash),
+            sent(&self.context),
+        ]
+    }
+}
+
+/// How many bytes short of its declared length a received body is. A body
+/// cut short on the wire is a read error, so a short one with none was read
+/// by something in front of the SDK.
+fn missing_bytes(headers: &dyn Headers, body: &[u8]) -> u64 {
+    let declared = headers
+        .get(http::header::CONTENT_LENGTH.as_str())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    declared.saturating_sub(body.len() as u64)
+}
+
+/// The refusal for a body that was read before the SDK could verify it.
+/// Hashing what is left would accept a body added to a request that was
+/// signed as having none.
+fn body_already_read(missing: u64) -> Error {
+    Error::new(
+        ErrorCode::RawBodyUnavailable,
+        format!(
+            "request body is {missing} bytes short of its declared length; read it only after the SDK has verified it"
+        ),
+    )
 }
 
 pub(crate) fn body_too_large() -> Error {

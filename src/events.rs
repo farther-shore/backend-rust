@@ -1010,7 +1010,7 @@ mod tests {
             let hex: String = derived.iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(hex, case["usageSigningSeed"]);
             assert_eq!(
-                wire::public_key_base64url(&derived),
+                crate::signing::issue::public_key(&derived),
                 case["usageSigningPublicKey"]
             );
         }
@@ -1023,13 +1023,6 @@ mod tests {
             let body = ascii_json(&payload.to_string());
             assert!(body.bytes().all(|b| b <= 0x7e));
             assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), *payload);
-            let secret = encoding["secret"].as_str().unwrap();
-            let signature = wire::hmac_base64url(body.as_bytes(), secret);
-            assert!(wire::hmac_matches(
-                secret.as_bytes(),
-                body.as_bytes(),
-                &wire::decode_base64url(&signature).unwrap()
-            ));
         }
     }
     #[test]
@@ -1041,13 +1034,6 @@ mod tests {
             let body = ascii_json(&payload.to_string());
             assert!(body.is_ascii());
             assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), *payload);
-            let secret = encoding["secret"].as_str().unwrap();
-            let signature = wire::hmac_base64url(body.as_bytes(), secret);
-            assert!(wire::hmac_matches(
-                secret.as_bytes(),
-                body.as_bytes(),
-                &wire::decode_base64url(&signature).unwrap()
-            ));
         }
     }
     #[test]

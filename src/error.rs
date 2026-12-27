@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use http::StatusCode;
 
-use crate::vocabulary::ErrorCode;
+use crate::vocabulary::{ErrorCode, SignatureRefusalReason};
 use crate::wire;
 
 /// The cause of an [`Error`], from [`std::error::Error::source`].
@@ -24,7 +24,7 @@ pub(crate) type Source = Arc<dyn std::error::Error + Send + Sync>;
 /// fn describe(error: &Error) -> &'static str {
 ///     match error.code() {
 ///         ErrorCode::PermissionDenied => "the caller lacks a permission",
-///         ErrorCode::ExpiredSignature | ErrorCode::ClockSkew => "check the server clock",
+///         ErrorCode::ExpiredSignature => "check the server clock",
 ///         _ => "refused",
 ///     }
 /// }
@@ -98,8 +98,16 @@ impl Error {
         self.required_permission.as_deref()
     }
 
+    /// Why a signature was refused, where that says more than
+    /// [`code`](Self::code) does.
+    #[must_use]
+    pub fn reason(&self) -> Option<SignatureRefusalReason> {
+        SignatureRefusalReason::parse(self.details.get(wire::REASON_KEY)?)
+    }
+
     /// The JSON response body: `{"error": "<code>"}` plus any details, such
-    /// as the `routeId` of a `route_unknown` error.
+    /// as the `routeId` of a `route_unknown` error or the `reason` of a
+    /// refused signature.
     #[must_use]
     pub fn body(&self) -> String {
         let mut body: serde_json::Map<String, serde_json::Value> = self

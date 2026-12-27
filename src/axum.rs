@@ -27,16 +27,16 @@
 //! # }
 //! ```
 
-use ::axum::extract::FromRequestParts;
+use std::convert::Infallible;
+
+use ::axum::extract::{FromRequestParts, OptionalFromRequestParts};
 use ::axum::response::{IntoResponse, Response};
 use http::header;
 use http::request::Parts;
 
-use crate::integration::unverified;
+use crate::integration::{unverified, JSON_CONTENT_TYPE};
 pub use crate::tower::FartherShoreLayer;
 use crate::{Caller, Context, Error, ReportError};
-
-const JSON: &str = "application/json; charset=utf-8";
 
 impl<S: Send + Sync> FromRequestParts<S> for Context {
     type Rejection = Error;
@@ -54,13 +54,40 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Error> {
-        Caller::try_from(Context::from_request_parts(parts, state).await?)
+        let context = <Context as FromRequestParts<S>>::from_request_parts(parts, state).await?;
+        Caller::try_from(context)
+    }
+}
+
+/// `Option<Context>` is `None` on a request the layer did not verify, for a
+/// handler that also serves routes outside it.
+impl<S: Send + Sync> OptionalFromRequestParts<S> for Context {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Option<Self>, Infallible> {
+        Ok(parts.extensions.get::<Context>().cloned())
+    }
+}
+
+/// `Option<Caller>` is `None` when the request has no caller, or was not
+/// verified at all.
+impl<S: Send + Sync> OptionalFromRequestParts<S> for Caller {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Option<Self>, Infallible> {
+        let context = parts.extensions.get::<Context>().cloned();
+        Ok(context.and_then(|context| Caller::try_from(context).ok()))
     }
 }
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (self.status(), [(header::CONTENT_TYPE, JSON)], self.body()).into_response()
+        (
+            self.status(),
+            [(header::CONTENT_TYPE, JSON_CONTENT_TYPE)],
+            self.body(),
+        )
+            .into_response()
     }
 }
 

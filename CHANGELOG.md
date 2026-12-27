@@ -6,6 +6,137 @@ break the API, and each break is listed here.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+Requests and webhooks are verified with platform signatures v2, the only ones
+the platform sends. Earlier versions refuse every real request and webhook, so
+update to this one.
+
+### Breaking
+
+- A request is checked against the platform roots this crate pins, a short-lived
+  certificate, a 60 second window with 5 seconds of clock skew, and this secret
+  key's id. The SDK no longer fetches public keys. Nothing to change in your
+  code.
+- `ClientBuilder::environments` and `EnvironmentSelector::{Production, Preview,
+AllPreviews}` are removed. Write
+  `.environment(EnvironmentSelector::production())` or
+  `.environment(EnvironmentSelector::preview("pr-42"))`, with the preview's
+  name, slug or id. To serve several
+  environments from one process, leave it out. There is no selector for "every
+  preview": run a process for each, or one for everything the key serves.
+- When the platform cannot be reached, the cached configuration keeps working
+  for five minutes after its refresh was due, not five minutes after it was
+  loaded.
+- A preview name that fits more than one environment, one's name and another's
+  slug, selects none of them when no backend is set: the request is refused with
+  `environment_mismatch`. Use the id.
+- Webhooks have no secrets. Remove `Webhooks::secret` from a receiver used with
+  a client, and write `Webhooks::secret_key(FS_SECRET_KEY)` on one used without.
+- `webhooks::verify_webhook` takes `(headers, body, secret_key, roots)`. Pass
+  this backend's `FS_SECRET_KEY` and `PINNED_PLATFORM_ROOTS`.
+- A shared `NonceStore` must keep each id for at least 70 seconds. It was 605;
+  a longer time still works.
+- `ErrorCode::ClockSkew` and `ErrorCode::WebhookSecretsUnavailable` are no
+  longer raised. Match `ExpiredSignature` for a request outside the window.
+  `UnknownKeyId` now means the request was signed for another secret key.
+- Testing: `testing::webhook`, `webhook_secret` and `set_webhook_environments`
+  are removed. Sign with `Platform::webhook(..)`, and give a receiver used
+  without a client `.secret_key(testing::SECRET_KEY)` and
+  `.trusted_roots(platform.trusted_roots())`. `SignedRequest::key_id` and
+  `WebhookBuilder::secret` are now `secret_key`. `PlatformCall` has
+  `Configuration`, `Usage`, `Health` and `Drift`.
+
+### Added
+
+- `ClientBuilder::backend` with `ClientBuilder::environment` binds a process to
+  exactly one deployment. The first configuration fixes the business, backend
+  and environment; a refresh that changes any of them is refused with
+  `environment_mismatch` and never used.
+- `ClientBuilder::base_path("/api")` serves a backend whose origin has a path,
+  such as `https://example.com/api`. The gateway signs the path your customer
+  called, so every request, webhook and usage report was refused when your host
+  passed the prefix on. `Client::public_path` gives an integration of your own
+  the path without it. Write the path percent-encoded, as in the URL: a
+  character outside printable ASCII is `invalid_configuration`.
+- `Context::report_url` and `Context::environment_epoch`.
+- `Client::report_background_usage` works: save `Context::report_url` when the
+  customer starts the work.
+- `Client::ready_with_routes` compares the routes your app serves with the ones
+  your business declares, and returns a `RouteReport`.
+- `Error::reason` returns a `SignatureRefusalReason`, which is also in the
+  response body.
+- `PINNED_PLATFORM_ROOTS`, `PlatformRoot` and, for tests,
+  `ClientBuilder::trusted_roots`.
+- Every refused request is logged as a warning with its error code and an
+  explanation, never with a header, key or body.
+  `integration::log_refusal` does the same for an integration of your own.
+- A webhook handler or `WebhookStore` that returns an error or panics is logged
+  as a warning with the delivery id, the event type and the error.
+- `Client::flush(timeout)` waits for usage still being delivered and leaves
+  the client open. Await it before the response is handed to a host that
+  freezes the process afterwards. It returns `false` if deliveries were still
+  in flight.
+- `Client::check_signature` and `Client::verify_checked` prove a signature
+  from the headers alone and then verify the request without repeating that
+  work, for an integration of your own. `integration::BoundedBody::discarding`
+  reads a refused request's body without keeping it.
+- `testing::SignedRequest::sent_as` signs a request whose signature does not
+  verify.
+- axum: `Option<Caller>` and `Option<Context>` are extractors, `None` where
+  the plain extractor refuses.
+- README: where the layer must sit in an axum router or an actix-web app to
+  receive webhooks, a hyper example, what works with tonic (unary calls),
+  other frameworks, hosts that freeze after the response, and which other
+  crates' versions are part of this crate's API.
+
+### Changed
+
+- A failed request is not billed. When the service inside an integration
+  returns an error (under Actix, a handler's error answered as a `5xx`), or a
+  handler panics, before the response starts, the usage reported for the
+  response and an open stream meter are dropped, where they were delivered
+  afterwards. `ResponseGuard::fail` does the same for an integration of your
+  own.
+- The integrations prove the signature from the headers before they read the
+  request body. A request without a valid signature is refused with its `401`
+  whatever its size, where one with a body over 10 MiB was answered `413`,
+  and none of its body is kept. A changed body signed for another secret key
+  is `unknown_key_id`, where it was `body_hash_mismatch`.
+- A request whose body arrives after its signature window has closed is
+  refused with `401 expired_signature`, though its headers arrived in time.
+- A body shorter than the request's `Content-Length` is refused with
+  `400 raw_body_unavailable`: a layer in front read it. A request signed as
+  having no body was verified against the nothing that was left, so a body
+  added on the way passed.
+- `Client::verify_request` refuses a body for itself (`raw_body_unavailable`,
+  `body_too_large`) only once the signature holds. A request with no valid
+  signature is refused with its `401` first, as the integrations do.
+
+### Fixed
+
+- A `WebhookStore` that panics no longer reaches the server. A panic in `claim`
+  is answered with `store_unavailable`, and one in `settle` does not change the
+  answer.
+- An outage of the platform no longer slows every request down once a refresh is
+  due. A request waits 2 seconds for it, not 10, and goes on with the cached
+  configuration; the next attempt is 30 seconds later.
+- Once the platform rejects the secret key, or answers for another deployment,
+  every request is refused until a load succeeds. The cached configuration was
+  still served until its next refresh, for up to an hour.
+- A request signed under a newer policy version, for a route the client knows,
+  waits at most 2 seconds for the new configuration, not 10.
+- A successful answer that is not a configuration, such as a proxy's HTML page,
+  no longer refuses requests while the cached configuration is usable.
+- Usage reported after the response goes to the address the gateway signed into
+  the request.
+- Dropping the `report_background_usage` future no longer cancels the report.
+- A webhook handler that panics releases its claim on the delivery and answers
+  500 `handler_error`, so the platform retries. An observer that panics no
+  longer changes the answer.
+- actix-web: a request whose method cannot be read is refused instead of
+  being verified as a `GET`. No known request reaches this.
+
 ## [0.3.2] - 2026-12-18
 
 - `Client::report_background_usage` reports usage that no request caused, such

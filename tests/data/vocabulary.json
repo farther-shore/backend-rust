@@ -122,6 +122,15 @@
         "SATURATED": "saturated"
       }
     },
+    "SignatureRefusalReason": {
+      "about": "The precise reason a signed request was refused, in the refusal's `reason` detail. It is sent only where it says more than the error code: certificate_invalid and unknown_platform_root arrive as bad_signature, certificate_expired as expired_signature, key_not_authorized as unknown_key_id.",
+      "values": {
+        "CERTIFICATE_INVALID": "certificate_invalid",
+        "UNKNOWN_PLATFORM_ROOT": "unknown_platform_root",
+        "CERTIFICATE_EXPIRED": "certificate_expired",
+        "KEY_NOT_AUTHORIZED": "key_not_authorized"
+      }
+    },
     "WebhookVerificationReason": {
       "about": "Why a webhook signature was not accepted.",
       "values": {
