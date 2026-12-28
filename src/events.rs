@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[doc(hidden)]
@@ -73,32 +74,56 @@ impl From<crate::costs::ProductCostError> for BatchError {
 }
 type Result<T> = std::result::Result<T, ProductEventError>;
 use ProductEventErrorCode::*;
-/// Optional event timestamp and retry deduplication key.
-#[derive(Clone, Debug, Default)]
-#[doc(hidden)]
+/// When a tracked event happened and what makes it the same event on a retry,
+/// for [`Context::track_with_options`](crate::Context::track_with_options).
+///
+/// ```
+/// use std::time::{Duration, SystemTime};
+///
+/// use farthershore_backend::TrackOptions;
+///
+/// let options = TrackOptions::new()
+///     .at(SystemTime::now() - Duration::from_secs(90))
+///     .dedupe_key("export-41");
+/// # let _ = options;
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use]
 pub struct TrackOptions {
-    /// Reuse this key and name for retries of the same event.
-    #[doc(hidden)]
-    pub dedupe_key: Option<String>,
-    /// Epoch milliseconds; no timestamp is inferred when absent.
-    #[doc(hidden)]
-    pub at: Option<u64>,
+    pub(crate) dedupe_key: Option<String>,
+    pub(crate) at: Option<SystemTime>,
 }
 impl TrackOptions {
-    /// Sets the deduplication key.
-    #[must_use]
-    #[doc(hidden)]
+    /// No options: the event happened now, and each call records a new one.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Names the event so that a repeat is recorded once: pass the same key
+    /// on every retry, such as the id of the job that caused the event. The
+    /// same name and key for the same customer records it once, and two
+    /// customers can use the same key. An empty key is no key. With a key,
+    /// also set [`at`](Self::at).
     pub fn dedupe_key(mut self, key: impl Into<String>) -> Self {
         self.dedupe_key = Some(key.into());
         self
     }
-    /// Sets epoch milliseconds.
-    #[must_use]
-    #[doc(hidden)]
-    pub fn at(mut self, at: u64) -> Self {
+    /// Sets when the event happened, if not now. Set it with a dedupe key,
+    /// so a retry on a later day is not counted again on that day. A time
+    /// before 1970 cannot be recorded.
+    pub fn at(mut self, at: SystemTime) -> Self {
         self.at = Some(at);
         self
     }
+}
+/// A time as the wire carries it: milliseconds since 1970.
+fn epoch_millis(at: SystemTime) -> Result<u64> {
+    let millis = at
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u64::try_from(since.as_millis()).ok())
+        .unwrap_or(u64::MAX);
+    time_valid(&json!(millis))?;
+    Ok(millis)
 }
 fn name_valid(name: &str) -> Result<()> {
     if name.is_empty()
@@ -215,34 +240,28 @@ pub(crate) fn validate_events(value: &Value, batch: bool) -> Result<()> {
     let events = value[names::EVENTS]
         .as_array()
         .ok_or_else(|| fail(InvalidBatch, "Supply an events array."))?;
+    // A report is the events of one call to the report address.
+    if !batch && events.is_empty() {
+        return Err(fail(InvalidBatch, "Report at least one event."));
+    }
     let max = if batch {
         PRODUCT_EVENT_BATCH_COUNT
     } else {
-        PRODUCT_EVENT_IN_BAND_COUNT
+        PRODUCT_EVENT_REPORT_COUNT
     };
     if events.len() > max {
         return Err(fail(
             TooManyEvents,
-            "Split events into smaller batches (20 per response, 500 per batch).",
+            "Split events into smaller batches (20 per report, 500 per batch).",
         ));
     }
     for event in events {
         validate_event(event, batch)?;
     }
-    let size = if batch {
-        compact(value).unwrap_or_default().len()
-    } else {
-        compact(&value[names::EVENTS]).unwrap_or_default().len()
-    };
-    let max = if batch {
-        PRODUCT_EVENT_BATCH_BYTES
-    } else {
-        PRODUCT_EVENT_IN_BAND_BYTES
-    };
-    if size > max {
+    if batch && compact(value).unwrap_or_default().len() > PRODUCT_EVENT_BATCH_BYTES {
         return Err(fail(
             EventsTooLarge,
-            "Split events to fit 8 KB per response or 256 KB per batch.",
+            "Split events to fit 256 KB per batch.",
         ));
     }
     Ok(())
@@ -295,6 +314,14 @@ pub fn derive_product_event_id(name: &str, dedupe_key: &str) -> Result<String> {
         dedupe_key,
     ))
 }
+/// What an event's id is derived from beside its name: the customer's
+/// subscriber id, one line feed and the key.
+fn customer_key(customer: Option<&str>, dedupe_key: String) -> String {
+    match customer {
+        Some(customer) => format!("{customer}\n{dedupe_key}"),
+        None => dedupe_key,
+    }
+}
 #[derive(Default)]
 pub(crate) struct Factory {
     last_ms: u64,
@@ -323,26 +350,28 @@ impl Factory {
             (u128::from(now) << 80) | self.random,
         ))
     }
+    /// Makes one event. `customer` is the subscriber id the event is about:
+    /// a dedupe key is that customer's own, so the same key for two customers
+    /// names two events (`tests/data/events-report.json`, `dedupe`).
     pub(crate) fn create(
         &mut self,
         name: &str,
         props: Option<Value>,
         options: TrackOptions,
+        customer: Option<&str>,
     ) -> Result<Value> {
         name_valid(name)?;
         if let Some(p) = &props {
             properties_valid(p)?;
         }
-        if let Some(at) = options.at {
-            time_valid(&json!(at))?;
-        }
-        let id = if let Some(key) = options.dedupe_key {
-            derive_product_event_id(name, &key)?
-        } else {
-            self.next_id()?
+        let at = options.at.map(epoch_millis).transpose()?;
+        // An empty key is no key: the event gets an id of its own.
+        let id = match options.dedupe_key.filter(|key| !key.is_empty()) {
+            Some(key) => derive_product_event_id(name, &customer_key(customer, key))?,
+            None => self.next_id()?,
         };
         let mut event = json!({names::ID: id, names::NAME: name});
-        if let Some(at) = options.at {
+        if let Some(at) = at {
             event[names::AT] = json!(at);
         }
         if let Some(props) = props {
@@ -370,12 +399,14 @@ pub(crate) fn ascii_json(json: &str) -> String {
     }
     out
 }
+/// Starts sending one event on its own call, without waiting for the answer.
+pub(crate) type PostEvent = Arc<dyn Fn(Value) + Send + Sync>;
+/// What becomes of costs a response did not carry: a warning, once.
 #[derive(Default)]
 pub(crate) struct AnalyticsWarning {
     pending: std::sync::atomic::AtomicBool,
     warned: std::sync::atomic::AtomicBool,
     warn: Option<Warn>,
-    message: Option<&'static str>,
 }
 impl std::fmt::Debug for AnalyticsWarning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -383,16 +414,9 @@ impl std::fmt::Debug for AnalyticsWarning {
     }
 }
 impl AnalyticsWarning {
-    pub(crate) fn new(warn: Warn) -> Self {
-        Self {
-            warn: Some(warn),
-            ..Default::default()
-        }
-    }
     pub(crate) fn costs(warn: Warn) -> Self {
         Self {
             warn: Some(warn),
-            message: Some(names::COST_WARNING),
             ..Default::default()
         }
     }
@@ -400,7 +424,7 @@ impl AnalyticsWarning {
         use std::sync::atomic::Ordering::SeqCst;
         if self.pending.load(SeqCst) && !self.warned.swap(true, SeqCst) {
             if let Some(warn) = &self.warn {
-                crate::warning::safe_warn(warn, self.message.unwrap_or(names::EVENTS_WARNING));
+                crate::warning::safe_warn(warn, names::COST_WARNING);
             }
         }
     }
@@ -503,6 +527,7 @@ fn event_values(inputs: &[ProductEventInput]) -> std::result::Result<Vec<Value>,
             &input.name,
             input.properties.clone().map(Value::Object),
             input.options.clone(),
+            None,
         )?;
         event[names::CUSTOMER] = json!(input.customer);
         events.push(event);
@@ -823,7 +848,10 @@ mod tests {
             customer: value["customer"].as_str().unwrap_or_default().into(),
             properties: value.get("properties").and_then(Value::as_object).cloned(),
             options: TrackOptions {
-                at: value.get("at").and_then(Value::as_u64),
+                at: value
+                    .get("at")
+                    .and_then(Value::as_u64)
+                    .map(|at| UNIX_EPOCH + std::time::Duration::from_millis(at)),
                 dedupe_key: value
                     .get("dedupe_key")
                     .and_then(Value::as_str)
@@ -954,7 +982,7 @@ mod tests {
     fn all_contract_cases() {
         for case in vectors()["cases"].as_array().unwrap() {
             let result = match case["schema"].as_str().unwrap() {
-                "inBand" => validate(&case["input"], false),
+                "report" => validate(&case["input"], false),
                 "batch" => validate(&case["input"], true),
                 "response" => validate_response(&case["input"]).map_err(BatchError::from),
                 schema => panic!("unknown schema {schema}"),
@@ -967,7 +995,8 @@ mod tests {
             );
             if let Some(bytes) = case["expectedBytes"].as_u64() {
                 let input = &case["input"];
-                let size = if case["schema"] == "inBand" {
+                // A report case counts the bytes of its events alone.
+                let size = if case["schema"] == "report" {
                     compact(&input["events"]).unwrap().len()
                 } else {
                     compact(input).unwrap().len()
@@ -1042,22 +1071,43 @@ mod tests {
         let mut previous = String::new();
         for _ in 0..1000 {
             let event = factory
-                .create("report.exported", None, TrackOptions::default())
+                .create("report.exported", None, TrackOptions::default(), None)
                 .unwrap();
             let id = event["id"].as_str().unwrap();
             assert!(id > previous.as_str());
             previous = id.into();
         }
+        let second = std::time::Duration::from_secs(1);
+        // Before 1970, and past the largest whole number every SDK can send.
+        for at in [
+            UNIX_EPOCH - second,
+            UNIX_EPOCH + std::time::Duration::from_millis(1 << 53),
+        ] {
+            assert_eq!(
+                factory
+                    .create("ok", None, TrackOptions::new().at(at), None)
+                    .unwrap_err()
+                    .code,
+                InvalidEventTime
+            );
+        }
+        let event = factory
+            .create(
+                "ok",
+                None,
+                TrackOptions::new().at(UNIX_EPOCH + second),
+                None,
+            )
+            .unwrap();
+        assert_eq!(event["at"], 1000);
         assert_eq!(
             factory
-                .create("ok", None, TrackOptions::default().at(u64::MAX))
-                .unwrap_err()
-                .code,
-            InvalidEventTime
-        );
-        assert_eq!(
-            factory
-                .create("ok", Some(json!({"x": null})), TrackOptions::default())
+                .create(
+                    "ok",
+                    Some(json!({"x": null})),
+                    TrackOptions::default(),
+                    None
+                )
                 .unwrap_err()
                 .code,
             InvalidEventProperty

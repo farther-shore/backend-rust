@@ -6,6 +6,60 @@ break the API, and each break is listed here.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+- `Usage::property` adds up to three text or boolean values that describe a
+  measurement for analytics. They are never rated and need no declaration. One
+  that cannot be stored is left out with a logged warning, and so are the
+  properties of usage with no measurement: they need a meter and values.
+- `Context::track` records that something happened for the request's
+  customer, for analytics: `fs.track("report.exported",
+EventProperties::new().set("format", "pdf"))`. Events are never billed and
+  need no declaration. An event keeps up to 8 properties (numbers, booleans
+  and text of up to 64 bytes on one line). It returns nothing and never fails
+  the request: what cannot be recorded is left out with a logged warning. The
+  SDK sends the event to Farther Shore in the background, and the response
+  never waits for it. Nothing about the response changes that: the event is sent
+  whether or not the request reports usage, when the handler fails, and when
+  the caller has gone away. `Client::flush` waits for every event being sent
+  when it is called, and `Client::shutdown` for every event still being sent.
+  A request with no customer records no event, and a warning says so. Every
+  event that is not recorded is one warning,
+  `track("<name>") was not recorded: <reason>`, also when the runtime its send
+  was on has stopped. A name in a warning is quoted, kept on one line and cut
+  to 64 characters. Only events from production are kept: an event from a
+  preview is discarded, with no warning.
+- `Context::track_with_options` takes `TrackOptions::dedupe_key`, which makes
+  a repeat count once, and `TrackOptions::at`, the time the event happened.
+  The same name and key for the same customer records the event once, two
+  customers can use the same key, and an empty key is no key. With a key,
+  also pass the time, so a retry on a later day is not counted again on that
+  day.
+- `Client::track` records an `AnalyticsEvent` that no request caused, for the
+  customer and report address saved from one of their requests, as
+  `report_background_usage` does for usage. Await it: nothing is sent until
+  you do, and it returns once Farther Shore has answered. It never fails: an
+  event that cannot be sent, or that is refused, is a logged warning. A busy
+  platform is tried again with the same event. Its `dedupe_key` and `at` work
+  as in a request.
+- `testing::Platform::tracked` lists the events a backend tracked, once per
+  event id. Flush the client, then read it. A `testing::TrackedEvent` names
+  its customer (`subscriber_id`) and, for an event of a request, that request
+  (`request_id`).
+
+### Changed
+
+- `Client::flush(timeout)` also waits for tracked events, and waits only for
+  what is being delivered when it is called, not for another request's usage or
+  for a response to finish. Await it as the last step of a handler on a host
+  that freezes your code once it has answered.
+
+### Fixed
+
+- Usage reported after a response has started appears in analytics: its
+  report names the request's customer, route and plan, and when it was
+  reported, the same on every retry. It was billed and missing from analytics.
+
 ## [0.4.0] - 2026-12-27
 
 Requests and webhooks are verified with platform signatures v2, the only ones

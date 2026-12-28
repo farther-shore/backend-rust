@@ -31,15 +31,8 @@ fn client(platform: &Platform) -> (farthershore_backend::Client, Arc<Mutex<Vec<S
 }
 fn assert_warnings(warnings: &Mutex<Vec<String>>, usage: bool) {
     let warnings = warnings.lock().unwrap();
-    assert_eq!(warnings.len(), if usage { 0 } else { 2 }, "{warnings:?}");
+    assert_eq!(warnings.len(), if usage { 0 } else { 1 }, "{warnings:?}");
     if !usage {
-        assert_eq!(
-            warnings
-                .iter()
-                .filter(|v| v.contains("events were not sent"))
-                .count(),
-            1
-        );
         assert_eq!(
             warnings
                 .iter()
@@ -56,15 +49,6 @@ async fn track(context: &Context, usage: bool) {
         Some(&json!(["events-v1", "costs-v1"]))
     );
     assert_eq!(claims.claim("unknownClaim"), Some(&json!({"ignored":true})));
-    context
-        .track(
-            "report.exported",
-            Some(serde_json::Map::from_iter([(
-                "label".into(),
-                json!("東京😀"),
-            )])),
-        )
-        .unwrap();
     context
         .cost(
             "inference.tokens",
@@ -97,11 +81,10 @@ fn assert_payload(body: Option<&str>, expected: bool, usage: bool) {
     if let Some(body) = body {
         assert!(body.is_ascii());
         let value: Value = serde_json::from_str(body).unwrap();
-        assert_eq!(value["eventsVersion"], 1);
+        assert!(value.get("events").is_none());
         assert_eq!(value["costsVersion"], 1);
         assert_eq!(value["costs"][0]["model"], "東京😀");
         assert_eq!(value["costs"][0]["amount"], "0.123456");
-        assert_eq!(value["events"][0]["properties"]["label"], "東京😀");
         assert_eq!(value.get("measurements").is_some(), usage);
     }
 }

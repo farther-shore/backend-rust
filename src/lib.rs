@@ -98,18 +98,23 @@ pub mod costs;
 mod error;
 #[doc(hidden)]
 pub mod events;
+mod events_report;
 mod http_client;
+mod instant;
 pub mod integration;
 mod names;
 mod nonce;
 mod permissions;
 mod platform;
+mod post_stream;
+mod properties;
 mod reporter_phase;
 mod request;
 mod request_analytics;
 mod routes;
 mod shared;
 mod signing;
+mod track;
 mod usage;
 mod usage_totals;
 mod verify;
@@ -134,6 +139,8 @@ pub mod testing;
 #[cfg(feature = "tower")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tower")))]
 pub mod tower;
+#[cfg(any(test, feature = "testing"))]
+mod tracked;
 
 pub use background_usage::{BackgroundUsage, BackgroundUsageResult, Balance};
 pub use claims::{Principal, SignedContext, Subject};
@@ -142,14 +149,17 @@ pub use context::{Caller, Context};
 #[doc(hidden)]
 pub use costs::{CostOptions, ProductCostError, ProductCostErrorCode, Quantities};
 pub use error::Error;
+pub use events::TrackOptions;
 pub use http::{Method, StatusCode};
 pub use http_client::{BoxError, HttpClient};
 pub use nonce::{MemoryNonceStore, NonceStore};
 pub use permissions::{permission_satisfies, route_permission};
 pub use platform::{Environment, EnvironmentSelector};
+pub use properties::{EventProperties, EventValue, PropertyValue};
 pub use request::{body_hash_exempt, Headers, IncomingBody, IncomingRequest, MAX_BODY_BYTES};
 pub use routes::RouteReport;
 pub use signing::{PlatformRoot, PINNED_PLATFORM_ROOTS};
+pub use track::AnalyticsEvent;
 pub use usage::{BoxFuture, ReportError, ReportResult, ResponseLane, StreamMeter, Usage};
 pub use vocabulary::{
     BackgroundUsageStopReason, CredentialKind, EnvironmentKind, ErrorCode, MemberVia, ReplayMode,
@@ -162,9 +172,8 @@ pub use vocabulary::{
     PRODUCT_COST_IN_BAND_BYTES, PRODUCT_COST_IN_BAND_COUNT, PRODUCT_COST_MODEL_CHARS,
     PRODUCT_COST_PROVIDER_CHARS, PRODUCT_COST_QUANTITY_COUNT, PRODUCT_COST_QUANTITY_KEY_CHARS,
     PRODUCT_COST_REQUEST_ID_CHARS, PRODUCT_EVENT_BATCH_BYTES, PRODUCT_EVENT_BATCH_COUNT,
-    PRODUCT_EVENT_IN_BAND_BYTES, PRODUCT_EVENT_IN_BAND_COUNT, PRODUCT_EVENT_NAME_CHARS,
-    PRODUCT_EVENT_PROPERTIES_BYTES, PRODUCT_EVENT_PROPERTY_KEY_CHARS,
-    PRODUCT_EVENT_PROPERTY_STRING_CHARS,
+    PRODUCT_EVENT_NAME_CHARS, PRODUCT_EVENT_PROPERTIES_BYTES, PRODUCT_EVENT_PROPERTY_KEY_CHARS,
+    PRODUCT_EVENT_PROPERTY_STRING_CHARS, PRODUCT_EVENT_REPORT_COUNT,
 };
 
 /// Compiles the README's examples as documentation tests.

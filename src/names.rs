@@ -78,6 +78,7 @@ pub(crate) const AT: &str = "at";
 pub(crate) const ID: &str = "id";
 pub(crate) const CUSTOMER: &str = "customer";
 pub(crate) const REQUEST_ID: &str = "requestId";
+pub(crate) const SUBSCRIBER_ID: &str = "subscriberId";
 pub(crate) const QUANTITIES_BASIS: &str = "quantities:";
 pub(crate) const EVENTS_VERSION_FIELD: &str = "eventsVersion";
 pub(crate) const EVENTS: &str = "events";
@@ -106,5 +107,3 @@ pub(crate) fn is_dim_value(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
-
-pub(crate) const EVENTS_WARNING: &str = "Analytics events were not sent: await tracking before headers close; pending events need in-band usage; use events::sign and events::send for responses without usage.";

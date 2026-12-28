@@ -2,13 +2,18 @@
 //! job.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::client::Client;
-use crate::usage::{validate_measurement, validate_units, Measurement, ReportError, Units, Usage};
+use crate::instant::format_rfc3339;
+use crate::properties::{storable, warn_unmeasured};
+use crate::shared::is_safe_address;
+use crate::usage::{
+    validate_measurement, validate_units, Measurement, ReportError, Units, Usage, Warn,
+};
 use crate::vocabulary::{BackgroundUsageStopReason, ErrorCode};
 
 /// One report of usage that no request caused.
@@ -103,7 +108,7 @@ impl Client {
         &self,
         report: BackgroundUsage,
     ) -> Result<BackgroundUsageResult, ReportError> {
-        let body = report.body()?;
+        let body = report.body(&self.shared.warn)?;
         // Its own task: the usage has happened, so a caller that goes away
         // must not cancel the report half-way.
         let (done, outcome) = tokio::sync::oneshot::channel();
@@ -133,7 +138,7 @@ fn read_answer(body: &[u8]) -> Option<BackgroundUsageResult> {
 }
 
 impl BackgroundUsage {
-    fn body(&self) -> Result<Bytes, ReportError> {
+    fn body(&self, warn: &Warn) -> Result<Bytes, ReportError> {
         for (name, value) in [
             ("source", &self.source),
             ("subscriber_id", &self.subscriber_id),
@@ -153,8 +158,12 @@ impl BackgroundUsage {
         let units = &self.usage.units_consumed;
         validate_units(units)?;
         let mut measurement = None;
-        if !self.usage.units_only() {
-            measurement = Some(within_platform_limits(validate_measurement(&self.usage)?)?);
+        if self.usage.units_only() {
+            warn_unmeasured(&self.usage.properties, warn);
+        } else {
+            let mut measured = within_platform_limits(validate_measurement(&self.usage)?)?;
+            measured.properties = storable(&self.usage.properties, warn);
+            measurement = Some(measured);
         }
         let event = Event {
             source: &self.source,
@@ -196,54 +205,11 @@ fn within_platform_limits(measurement: Measurement) -> Result<Measurement, Repor
     Ok(measurement)
 }
 
-/// Whether the secret key may be sent to this address: it never travels in
-/// the clear, except to this machine.
-fn is_safe_address(address: &str) -> bool {
-    let Ok(uri) = address.parse::<http::Uri>() else {
-        return false;
-    };
-    let Some(host) = uri.host().filter(|host| !host.is_empty()) else {
-        return false;
-    };
-    if uri.scheme() == Some(&http::uri::Scheme::HTTPS) {
-        return true;
-    }
-    uri.scheme() == Some(&http::uri::Scheme::HTTP)
-        && matches!(host, "localhost" | "127.0.0.1" | "[::1]")
-}
-
 fn invalid(message: impl Into<String>) -> ReportError {
     ReportError::Invalid {
         code: ErrorCode::InvalidBackgroundUsage,
         message: message.into(),
     }
-}
-
-/// A time in UTC to the millisecond, such as `2026-12-15T12:01:00.000Z`.
-pub(crate) fn format_rfc3339(since_epoch: Duration) -> String {
-    let unix_seconds = since_epoch.as_secs();
-    let days = (unix_seconds / 86_400) as i64 + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    let seconds = unix_seconds % 86_400;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        seconds / 3600,
-        seconds % 3600 / 60,
-        seconds % 60,
-        since_epoch.subsec_millis()
-    )
 }
 
 #[cfg(test)]
@@ -257,6 +223,7 @@ mod tests {
     use crate::http_client::{BoxError, HttpClient};
     use crate::usage::{lock, BoxFuture};
     use crate::{names, wire};
+    use std::time::Duration;
 
     const KEY: &str = "fsrt_test_background";
     const COUNTED: &str = r#"{"accepted":true,"stop":false}"#;
@@ -337,6 +304,14 @@ mod tests {
         for (measure, value) in fields["values"].as_object().into_iter().flatten() {
             usage = usage.value(measure, value.as_u64().unwrap());
         }
+        // The type refuses what is neither text nor a boolean.
+        for (name, value) in fields["properties"].as_object().into_iter().flatten() {
+            if let Some(text) = value.as_str() {
+                usage = usage.property(name, text);
+            } else if let Some(flag) = value.as_bool() {
+                usage = usage.property(name, flag);
+            }
+        }
         BackgroundUsage {
             source: text("source"),
             subscriber_id: text("subscriberId"),
@@ -389,6 +364,29 @@ mod tests {
             assert_eq!(code.as_str(), case["code"], "{case}");
             assert!(lock(&gateway.sent).is_empty());
         }
+    }
+
+    /// Units alone have no measurement to keep properties on.
+    #[tokio::test]
+    async fn properties_beside_units_alone_are_one_warning() {
+        let cases = cases();
+        let units = || Usage::default().units_consumed("credits", "7.5");
+        let mut bodies = Vec::new();
+        for (usage, warned) in [(units(), 0), (units().property("region", "eu"), 1)] {
+            let (mut fs, gateway) = client(counted());
+            let warnings = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&warnings);
+            Arc::get_mut(&mut fs.shared).unwrap().warn =
+                Arc::new(move |message: &str| lock(&sink).push(message.to_owned()));
+            let mut given = report(&cases, &serde_json::json!({}));
+            given.usage = usage;
+            let result = fs.report_background_usage(given).await;
+            assert_eq!(result, Ok(BackgroundUsageResult::default()));
+            bodies.push(lock(&gateway.sent)[0].body().clone());
+            let expected = "a usage report left out its properties: they describe a measurement, so they need a meter and values. The usage was reported.";
+            assert_eq!(*lock(&warnings), vec![expected; warned]);
+        }
+        assert_eq!(bodies[0], bodies[1], "the report is unchanged");
     }
 
     #[tokio::test]
@@ -481,13 +479,5 @@ mod tests {
         ] {
             assert!(!is_safe_address(address), "{address}");
         }
-    }
-
-    #[test]
-    fn formats_rfc3339() {
-        let format = |millis| format_rfc3339(Duration::from_millis(millis));
-        assert_eq!(format(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(format(1_796_042_096_250), "2026-11-30T12:34:56.250Z");
-        assert_eq!(format(1_709_164_800_000), "2024-02-29T00:00:00.000Z");
     }
 }

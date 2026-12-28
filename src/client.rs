@@ -1,7 +1,6 @@
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -12,12 +11,14 @@ use tokio::sync::Notify;
 use crate::base_path;
 use crate::context::Context;
 use crate::error::Error;
+use crate::events_report::RequestEvents;
 use crate::http_client::{Api, Clock, HttpClient};
 use crate::names;
 use crate::nonce::{MemoryNonceStore, NonceStore, RefreshLimiter};
 use crate::platform::{is_exact_name, ConfigCache, EnvironmentSelector};
+use crate::post_stream::LateUsage;
 use crate::request::{Extracted, Headers, IncomingBody, IncomingRequest};
-use crate::shared::{Shared, Warn};
+use crate::shared::{InFlight, Shared, Warn};
 use crate::signing::{self, Checker, PlatformRoot, PINNED_PLATFORM_ROOTS};
 use crate::usage::{default_warn, Deliver, Reporter};
 use crate::verify;
@@ -25,7 +26,7 @@ use crate::vocabulary::{ErrorCode, ReplayMode, SECRET_KEY_ENV};
 use crate::webhook_receiver;
 use crate::webhook_signature::DeliveryHeaders;
 use crate::webhooks::{WebhookResponse, Webhooks};
-use crate::wire;
+use crate::wire::{self, lock};
 
 /// Proof that the gateway signed a request's headers, from
 /// [`Client::check_signature`]. Pass it to
@@ -120,11 +121,12 @@ impl Client {
         }
     }
 
-    /// Waits for responses still open and usage still being delivered, then
-    /// tells the platform this process is stopping. Call it after the HTTP server has shut down, and
-    /// bound it with a timeout if the process must exit by a deadline.
+    /// Waits for responses still open and for usage and analytics events
+    /// still being delivered, then tells the platform this process is
+    /// stopping. Call it after the HTTP server has shut down, and bound it
+    /// with a timeout if the process must exit by a deadline.
     pub async fn shutdown(&self) {
-        self.idle().await;
+        self.wait(InFlight::is_idle).await;
         self.shared.report_health(wire::HEALTH_STOPPING).await;
     }
 
@@ -205,23 +207,33 @@ impl Client {
         self.verify(Some(proof), request)
     }
 
-    /// Waits for usage still being delivered and leaves the client open, so
-    /// it can be called after every request. Use it on a host that stops the
-    /// process once a response is sent. Returns `false` if deliveries were
-    /// still in flight after `timeout`; they carry on regardless.
+    /// Waits for the usage and analytics events being delivered when it is
+    /// called, and leaves the client open, so it can be called after every
+    /// request. On a host that freezes your code once it has answered, do the
+    /// work in a function of its own, then await this on its result before the
+    /// handler returns, so what a handler that fails has sent is delivered
+    /// too.
+    ///
+    /// It waits for nothing that starts later, such as another request's
+    /// events, and not for a response to finish, so a handler can await it.
+    /// Returns `false` if those deliveries were still in flight after
+    /// `timeout`; they carry on regardless.
     pub async fn flush(&self, timeout: Duration) -> bool {
-        tokio::time::timeout(timeout, self.idle()).await.is_ok()
+        let started = lock(&self.shared.in_flight).started();
+        let delivered = self.wait(|in_flight| in_flight.sent_before(started));
+        tokio::time::timeout(timeout, delivered).await.is_ok()
     }
 
-    async fn idle(&self) {
+    /// Waits until what is in flight is `done`.
+    async fn wait(&self, done: impl Fn(&InFlight) -> bool) {
         loop {
-            let idle = self.shared.idle.notified();
-            tokio::pin!(idle);
-            idle.as_mut().enable();
-            if self.shared.pending.load(Ordering::SeqCst) == 0 {
+            let finished = self.shared.finished.notified();
+            tokio::pin!(finished);
+            finished.as_mut().enable();
+            if done(&lock(&self.shared.in_flight)) {
                 break;
             }
-            idle.await;
+            finished.await;
         }
     }
 
@@ -248,33 +260,35 @@ impl Client {
             let lane = extracted.response.clone();
             let verified = verify::verify(&shared, &config, extracted).await?;
 
-            let request_id = verified.request_id.clone();
-            let report_url = verified.report_url.clone();
-            let subscription_id = verified
-                .signed_context
-                .as_ref()
-                .and_then(|context| context.subscription_id.clone());
+            let claims = verified.signed_context.as_ref();
+            let subscriber_id = claims.and_then(|context| context.subscriber_id.clone());
+            let late = Arc::new(LateUsage {
+                report_url: verified.report_url.clone(),
+                request_id: verified.request_id.clone(),
+                route_id: verified.route_id.clone(),
+                subscription_id: claims.and_then(|context| context.subscription_id.clone()),
+                subscriber_id: subscriber_id.clone(),
+                compiled_plan_id: claims.and_then(|context| context.compiled_plan_id.clone()),
+            });
             let delivering = Arc::clone(&shared);
             let deliver: Deliver = Box::new(move |measurements, units| {
-                let shared = Arc::clone(&delivering);
-                let request_id = request_id.clone();
-                let report_url = report_url.clone();
-                let subscription_id = subscription_id.clone();
-                Box::pin(async move {
-                    shared
-                        .deliver_post_stream(
-                            &report_url,
-                            &request_id,
-                            subscription_id.as_deref(),
-                            measurements,
-                            units,
-                        )
-                        .await
-                })
+                let (shared, late) = (Arc::clone(&delivering), Arc::clone(&late));
+                Box::pin(
+                    async move { shared.deliver_post_stream(&late, measurements, units).await },
+                )
             });
-            let mut reporter =
-                Reporter::new(shared.secret_key.clone(), method, path, lane, deliver);
+            let events = RequestEvents {
+                report_url: verified.report_url.clone(),
+                subscriber_id,
+                request_id: verified.request_id.clone(),
+            };
+            // A request that names no customer keys its events under none.
+            let customer = events.subscriber_id.clone().unwrap_or_default();
+            let secret_key = shared.secret_key.clone();
+            let events = events.channel(&shared);
+            let mut reporter = Reporter::new(secret_key, method, path, lane, deliver, events);
             reporter.warn = Arc::clone(&shared.warn);
+            reporter.customer = customer;
             let spawning = Arc::clone(&shared);
             reporter.spawn = Arc::new(move |future| spawning.spawn_warning(future));
             let reporter = Arc::new(reporter);
@@ -581,8 +595,8 @@ impl ClientBuilder {
                 retry_delays: self
                     .retry_delays
                     .unwrap_or_else(|| [100, 250, 500].map(Duration::from_millis).to_vec()),
-                pending: AtomicUsize::new(0),
-                idle: Notify::new(),
+                in_flight: Mutex::default(),
+                finished: Notify::new(),
                 runtime: Handle::try_current()
                     .ok()
                     .map(OnceLock::from)

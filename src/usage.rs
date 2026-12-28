@@ -7,7 +7,8 @@ use serde::Serialize;
 use tokio::sync::watch;
 
 use crate::events::AnalyticsWarning;
-use crate::usage_totals::MAX_SAFE_INTEGER;
+use crate::properties::{storable, warn_unmeasured, Properties, PropertyValue};
+use crate::usage_totals::{format_units, parse_units, MAX_SAFE_INTEGER};
 use crate::vocabulary::{ErrorCode, Transport};
 use crate::{names, wire};
 
@@ -15,7 +16,7 @@ pub(crate) use crate::warning::{default_warn, safe_warn, Warn};
 pub(crate) type WarningOutcome = Option<(Warn, String)>;
 type WarningSpawn = Arc<dyn Fn(BoxFuture<'static, WarningOutcome>) + Send + Sync>;
 
-const MEASUREMENTS_VERSION: u8 = 1;
+pub(crate) const MEASUREMENTS_VERSION: u8 = 1;
 
 /// The most measurements one request's usage may carry, on either transport.
 /// The platform refuses a longer list whole, so it is refused here first.
@@ -33,7 +34,6 @@ fn check_measurement_count(count: usize) -> Result<(), ReportError> {
     Ok(())
 }
 const MAX_UNITS_ENTRIES: usize = 16;
-const UNITS_SCALE: usize = 9;
 
 // Names every JSON object carries in JavaScript; the platform refuses them as
 // unit keys.
@@ -84,6 +84,7 @@ pub struct Usage {
     meter: String,
     values: BTreeMap<String, u64>,
     dims: BTreeMap<String, String>,
+    pub(crate) properties: Properties,
     pub(crate) units_consumed: BTreeMap<String, String>,
 }
 
@@ -107,6 +108,17 @@ impl Usage {
     /// `("model", "fast")`. Every measurement on one request shares one set.
     pub fn dim(mut self, dimension: impl Into<String>, value: impl Into<String>) -> Self {
         self.dims.insert(dimension.into(), value.into());
+        self
+    }
+
+    /// Describes the measurement for analytics only, such as
+    /// `("region", "eu")` or `("cached", true)`. A property needs a meter and
+    /// values, needs no declaration and never changes what a call costs. A
+    /// measurement carries up to 3, a name is lowercase letters, digits and
+    /// `_`, and text is up to 64 bytes on one line. One that does not fit is
+    /// left out with a logged warning, and the usage is still reported.
+    pub fn property(mut self, name: impl Into<String>, value: impl Into<PropertyValue>) -> Self {
+        self.properties.insert(name.into(), value.into());
         self
     }
 
@@ -195,46 +207,14 @@ fn is_unit_key(value: &str) -> bool {
         && !RESERVED_UNIT_KEYS.contains(&value)
 }
 
-/// Parses a decimal with at most 9 whole and 9 fractional digits into
-/// billionths.
-fn parse_units(value: &str) -> Option<u128> {
-    let (whole, fraction) = match value.split_once('.') {
-        Some((whole, fraction)) => (whole, Some(fraction)),
-        None => (value, None),
-    };
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    if !digits(whole) || whole.len() > 9 || (whole.len() > 1 && whole.starts_with('0')) {
-        return None;
-    }
-    let fraction = match fraction {
-        Some(fraction) if digits(fraction) && fraction.len() <= UNITS_SCALE => fraction,
-        Some(_) => return None,
-        None => "",
-    };
-    format!("{whole}{fraction:0<UNITS_SCALE$}").parse().ok()
-}
-
-fn format_units(total: u128) -> Option<String> {
-    let scale = 10u128.pow(UNITS_SCALE as u32);
-    let whole = total / scale;
-    if whole >= scale {
-        return None;
-    }
-    let fraction = format!("{:09}", total % scale);
-    let fraction = fraction.trim_end_matches('0');
-    Some(if fraction.is_empty() {
-        whole.to_string()
-    } else {
-        format!("{whole}.{fraction}")
-    })
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Measurement {
     pub meter: String,
     pub values: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub dims: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: Properties,
 }
 
 pub(crate) type Units = BTreeMap<String, String>;
@@ -283,6 +263,7 @@ pub(crate) fn validate_measurement(usage: &Usage) -> Result<Measurement, ReportE
         meter: usage.meter.clone(),
         values: usage.values.clone(),
         dims: usage.dims.clone(),
+        properties: Properties::new(),
     })
 }
 
@@ -368,50 +349,9 @@ struct HeaderPayload<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     units_consumed: Option<&'a Units>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    events_version: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    events: Option<&'a [serde_json::Value]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     costs_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     costs: Option<&'a [serde_json::Value]>,
-}
-
-/// The post-stream delivery body.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PostStreamEvent<'a> {
-    pub request_id: &'a str,
-    pub subscription_id: &'a str,
-    pub nonce: String,
-    pub meters: BTreeMap<String, u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub units_consumed: Option<&'a Units>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub measurements_version: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub measurements: Option<&'a [Measurement]>,
-}
-
-impl<'a> PostStreamEvent<'a> {
-    pub(crate) fn new(
-        request_id: &'a str,
-        subscription_id: &'a str,
-        nonce: String,
-        measurements: &'a [Measurement],
-        units: Option<&'a Units>,
-    ) -> Self {
-        let measured = !measurements.is_empty();
-        Self {
-            request_id,
-            subscription_id,
-            nonce,
-            meters: meter_totals(measurements),
-            units_consumed: units,
-            measurements_version: measured.then_some(MEASUREMENTS_VERSION),
-            measurements: measured.then_some(measurements),
-        }
-    }
 }
 
 /// The response headers of one request, while they can still be changed.
@@ -433,7 +373,6 @@ struct Lane {
     #[cfg(test)]
     fail_next_stamp: bool,
     headers: Vec<(HeaderName, HeaderValue)>,
-    analytics: Option<Arc<AnalyticsWarning>>,
     costs: Option<Arc<AnalyticsWarning>>,
 }
 
@@ -443,13 +382,8 @@ impl ResponseLane {
         Self::default()
     }
 
-    pub(crate) fn set_analytics_warning(&self, warning: Arc<AnalyticsWarning>, costs: bool) {
-        let mut lane = lock(&self.0);
-        if costs {
-            lane.costs = Some(warning);
-        } else {
-            lane.analytics = Some(warning);
-        }
+    pub(crate) fn set_costs_warning(&self, warning: Arc<AnalyticsWarning>) {
+        lock(&self.0).costs = Some(warning);
     }
 
     /// Marks the response as started and returns the headers to send with
@@ -459,10 +393,9 @@ impl ResponseLane {
         let mut lane = lock(&self.0);
         lane.closed = true;
         let headers = std::mem::take(&mut lane.headers);
-        let analytics = lane.analytics.clone();
         let costs = lane.costs.clone();
         drop(lane);
-        for warning in [analytics, costs].into_iter().flatten() {
+        if let Some(warning) = costs {
             warning.emit();
         }
         headers
@@ -526,6 +459,11 @@ pub(crate) struct Reporter {
     deliver: Arc<Deliver>,
     pub(crate) warn: Warn,
     pub(crate) spawn: WarningSpawn,
+    /// Starts the call that sends one tracked event to the platform.
+    pub(crate) post_event: crate::events::PostEvent,
+    /// The request's customer, whose own a dedupe key is. Empty when the
+    /// request names none.
+    pub(crate) customer: String,
     pub(crate) state: Arc<Mutex<ReporterState>>,
 }
 
@@ -541,11 +479,9 @@ pub(crate) struct ReporterState {
     pub(crate) abandoned_units: Option<Units>,
     pub(crate) phase: ReporterPhase,
     delivery_outcome: Option<watch::Receiver<Option<Result<(), ReportError>>>>,
-    pub(crate) events: Vec<serde_json::Value>,
     pub(crate) costs: Vec<serde_json::Value>,
     pub(crate) costs_warning: Arc<AnalyticsWarning>,
     pub(crate) factory: crate::events::Factory,
-    pub(crate) warning: Arc<AnalyticsWarning>,
 }
 
 impl Reporter {
@@ -555,6 +491,7 @@ impl Reporter {
         path: String,
         lane: Option<ResponseLane>,
         deliver: Deliver,
+        post_event: crate::events::PostEvent,
     ) -> Self {
         Self {
             secret_key,
@@ -570,6 +507,8 @@ impl Reporter {
                     }
                 });
             }),
+            post_event,
+            customer: String::new(),
             state: Arc::default(),
         }
     }
@@ -589,9 +528,10 @@ impl Reporter {
                 unit_maps.push(&entry.units_consumed);
             }
             if entry.units_only() {
+                warn_unmeasured(&entry.properties, &self.warn);
                 continue;
             }
-            let measurement = validate_measurement(entry)?;
+            let mut measurement = validate_measurement(entry)?;
             if measurements
                 .first()
                 .is_some_and(|first| first.dims != measurement.dims)
@@ -601,6 +541,7 @@ impl Reporter {
                     "one report carries one set of dims: report each set on its own request",
                 ));
             }
+            measurement.properties = storable(&entry.properties, &self.warn);
             measurements.push(measurement);
         }
         check_meter_totals(measurements.iter())?;
@@ -743,7 +684,6 @@ impl Reporter {
         if !measured && all_units.is_none() {
             return Ok(false);
         }
-        let include_events = !state.events.is_empty();
         let include_costs = !state.costs.is_empty();
         let payload = HeaderPayload {
             method: self.method.to_ascii_uppercase(),
@@ -752,8 +692,6 @@ impl Reporter {
             measurements_version: measured.then_some(MEASUREMENTS_VERSION),
             measurements: measured.then_some(&all),
             units_consumed: all_units.as_ref(),
-            events_version: include_events.then_some(names::EVENTS_VERSION),
-            events: include_events.then_some(state.events.as_slice()),
             costs_version: include_costs.then_some(names::COSTS_VERSION),
             costs: include_costs.then_some(state.costs.as_slice()),
         };
@@ -768,9 +706,6 @@ impl Reporter {
             (names::HEADER_METERING_TOKEN, &self.secret_key),
         ]) {
             return Ok(false);
-        }
-        if include_events {
-            state.warning.pending(false);
         }
         if include_costs {
             state.costs_warning.pending(false);
@@ -807,6 +742,7 @@ pub struct StreamMeter {
 pub(crate) struct MeterState {
     pub(crate) totals: Vec<(String, BTreeMap<String, u64>)>,
     dims: Option<BTreeMap<String, String>>,
+    properties: Properties,
     pub(crate) units: Option<Units>,
     pub(crate) outcome: Option<watch::Receiver<Outcome>>,
 }
@@ -884,6 +820,7 @@ impl StreamMeter {
         if let Some(units) = units {
             state.units = units;
         }
+        state.properties.extend(usage.properties);
         Ok(())
     }
 
@@ -937,11 +874,20 @@ impl StreamMeter {
                 meter,
                 values,
                 dims: state.dims.clone().unwrap_or_default(),
+                properties: state.properties.clone(),
                 units_consumed: BTreeMap::new(),
             })
             .collect();
         if let Some(units) = state.units.take() {
+            // With no measurement to go on, the properties stay with the
+            // units, and the reporter says it leaves them out.
+            let properties = if usage.is_empty() {
+                std::mem::take(&mut state.properties)
+            } else {
+                Properties::new()
+            };
             usage.push(Usage {
+                properties,
                 units_consumed: units,
                 ..Usage::default()
             });
@@ -977,6 +923,7 @@ mod tests {
         include!("../tests/support/reporter_phases.rs");
     }
     use super::*;
+    use crate::post_stream::PostStreamEvent;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     type Delivered = Arc<Mutex<Vec<(Vec<Measurement>, Option<Units>)>>>;
@@ -994,6 +941,7 @@ mod tests {
             "/v1/runs".into(),
             lane,
             deliver,
+            Arc::new(|_| {}),
         );
         (Arc::new(reporter), delivered)
     }
@@ -1180,8 +1128,8 @@ mod tests {
                     assert_eq!(value[names::COSTS][0][names::MODEL], "東京😀");
                     assert_eq!(value["measurements"][0]["values"]["calls"], 1);
                 }
-                reporter.warn_events();
-                reporter.warn_events();
+                reporter.warn_costs();
+                reporter.warn_costs();
                 let warnings = lock(&warnings);
                 assert_eq!(warnings.len(), usize::from(post_stream));
                 if !warnings.is_empty() {
@@ -1191,22 +1139,13 @@ mod tests {
         }
     }
     #[test]
-    fn analytics_only_never_stamps_in_either_order() {
-        for cost_first in [false, true] {
-            let lane = ResponseLane::new();
-            let (reporter, _) = reporter(Some(lane.clone()));
-            analytics(&reporter);
-            let warnings = cost_analytics(&reporter);
-            if cost_first {
-                reporter.cost("a", cost_options()).unwrap();
-            }
-            reporter.track("ok", None, Default::default()).unwrap();
-            if !cost_first {
-                reporter.cost("a", cost_options()).unwrap();
-            }
-            assert!(lane.close().is_empty());
-            assert_eq!(lock(&warnings).len(), 1);
-        }
+    fn costs_alone_never_stamp() {
+        let lane = ResponseLane::new();
+        let (reporter, _) = reporter(Some(lane.clone()));
+        let warnings = cost_analytics(&reporter);
+        reporter.cost("a", cost_options()).unwrap();
+        assert!(lane.close().is_empty());
+        assert_eq!(lock(&warnings).len(), 1);
     }
     #[test]
     fn costs_count_and_bytes_refuse_overflow_without_losing_stamps() {
@@ -1248,8 +1187,8 @@ mod tests {
             let warnings = cost_analytics(&reporter);
             let _ = lane.close();
             assert!(reporter.cost("a", cost_options()).is_err());
-            reporter.warn_events();
-            reporter.warn_events();
+            reporter.warn_costs();
+            reporter.warn_costs();
             assert_eq!(lock(&warnings).len(), 0);
         }
         let (reporter, _) = reporter(Some(ResponseLane::new()));
@@ -1267,15 +1206,11 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn costs_pending_then_usage_events_and_cost_resend_whole_payload() {
+    async fn costs_pending_then_usage_and_cost_resend_whole_payload() {
         let lane = ResponseLane::new();
         let (reporter, _) = reporter(Some(lane.clone()));
-        analytics(&reporter);
         let warnings = cost_analytics(&reporter);
         reporter.cost("a", cost_options()).unwrap();
-        reporter
-            .track("job.done", None, Default::default())
-            .unwrap();
         assert!(lock(&lane.0).headers.is_empty());
         reporter
             .report(vec![Usage::meter("jobs").value("count", 1)])
@@ -1286,9 +1221,6 @@ mod tests {
                 "b",
                 crate::costs::CostOptions::default().quantity("tokens", 2.0),
             )
-            .unwrap();
-        reporter
-            .track("job.done", None, Default::default())
             .unwrap();
         reporter
             .report(vec![Usage::meter("jobs").value("count", 2)])
@@ -1304,7 +1236,6 @@ mod tests {
             .unwrap();
         let value: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(value[names::COSTS].as_array().unwrap().len(), 2);
-        assert_eq!(value["events"].as_array().unwrap().len(), 2);
         assert_eq!(value["measurements"].as_array().unwrap().len(), 2);
         assert_eq!(value["rawDimsUnits"]["jobs"], 3);
         assert!(lock(&warnings).is_empty());
@@ -1321,7 +1252,7 @@ mod tests {
         reporter.cost("a", cost_options()).unwrap();
         let _ = lane.close();
         assert!(reporter.cost("a", cost_options()).is_err());
-        reporter.warn_events();
+        reporter.warn_costs();
         assert!(lock(&warnings).is_empty());
         assert_eq!(lock(&reporter.state).costs.len(), 1);
     }
@@ -1359,178 +1290,53 @@ mod tests {
         reporter.cost("a", cost_options()).unwrap();
         assert_eq!(lock(&reporter.state).costs.len(), 2);
     }
-    fn analytics(reporter: &Reporter) -> Arc<std::sync::atomic::AtomicUsize> {
-        let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = Arc::clone(&warnings);
-        reporter.configure_events(Arc::new(move |_| {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }));
-        warnings
-    }
     #[tokio::test]
-    async fn held_events_preserve_post_stream_billing() {
-        {
-            let lane = ResponseLane::new();
-            let (reporter, delivered) = reporter(Some(lane.clone()));
-            let warnings = analytics(&reporter);
-            reporter
-                .track(
-                    "report.exported",
-                    Some(serde_json::json!({"label":"日本語😀"})),
-                    Default::default(),
-                )
-                .unwrap();
-            let headers = lane.close();
-            assert!(headers.is_empty());
-            reporter
-                .report(vec![Usage::meter("calls").value("calls", 1)])
-                .await
-                .unwrap();
-            assert_eq!(lock(&delivered).len(), 1);
-            reporter.warn_events();
-            reporter.warn_events();
-            assert_eq!(warnings.load(std::sync::atomic::Ordering::SeqCst), 1);
-        }
-    }
-    #[tokio::test]
-    async fn pending_events_ride_later_usage_and_whole_header_is_ascii() {
+    async fn the_whole_header_is_ascii() {
         let lane = ResponseLane::new();
         let (mut reporter, _) = reporter(Some(lane.clone()));
         Arc::get_mut(&mut reporter).unwrap().path = "/東京😀".into();
-        let warnings = analytics(&reporter);
-        reporter
-            .track(
-                "ok",
-                Some(serde_json::json!({"label":"日本語😀"})),
-                Default::default(),
-            )
-            .unwrap();
-        assert!(lock(&lane.0).headers.is_empty());
         reporter
             .report(vec![Usage::meter("calls")
                 .value("calls", 1)
                 .dim("label", "fr-FR")])
             .await
             .unwrap();
-        let headers = lane.close();
-        let body = headers
-            .iter()
-            .find(|(k, _)| k == names::HEADER_METERING)
-            .unwrap()
-            .1
-            .to_str()
-            .unwrap();
+        let body = header(&lane, names::HEADER_METERING);
         assert!(body.is_ascii());
-        let value: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(value["eventsVersion"], 1);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(value["path"], "/東京😀");
-        assert_eq!(value["events"][0]["properties"]["label"], "日本語😀");
         assert_eq!(value["measurements"][0]["dims"]["label"], "fr-FR");
-        assert_eq!(warnings.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
+
+    /// An event is no part of a response: it goes to its sender at once, and
+    /// the usage headers never carry it.
     #[tokio::test]
-    async fn event_response_limit_is_shared_and_failed_track_keeps_headers() {
+    async fn a_tracked_event_goes_to_its_sender_and_never_onto_the_headers() {
         let lane = ResponseLane::new();
-        let (reporter, _) = reporter(Some(lane.clone()));
+        let (mut reporter, _) = reporter(Some(lane.clone()));
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&posted);
+        Arc::get_mut(&mut reporter).unwrap().post_event =
+            Arc::new(move |event| lock(&sink).push(event));
+        let properties = crate::properties::EventProperties::new();
+        reporter.track("before.usage", &properties, Default::default());
+        assert_eq!(lock(&posted).len(), 1, "sent at once, not held");
         reporter
             .report(vec![Usage::meter("calls").value("calls", 1)])
             .await
             .unwrap();
-        analytics(&reporter);
-        for _ in 0..20 {
-            reporter.track("ok", None, Default::default()).unwrap();
-        }
-        assert_eq!(
-            reporter
-                .track("ok", None, Default::default())
-                .unwrap_err()
-                .code,
-            crate::events::ProductEventErrorCode::TooManyEvents
-        );
-        let headers = lane.close();
-        let body = headers
+        reporter.track("after.usage", &properties, Default::default());
+        let body = header(&lane, names::HEADER_METERING);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(value.get(names::EVENTS).is_none(), "{body}");
+        assert!(value.get(names::EVENTS_VERSION_FIELD).is_none(), "{body}");
+        reporter.track("after.headers", &properties, Default::default());
+        reporter.warn_costs();
+        let names: Vec<String> = lock(&posted)
             .iter()
-            .find(|(k, _)| k == names::HEADER_METERING)
-            .unwrap()
-            .1
-            .to_str()
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(body).unwrap()["events"]
-                .as_array()
-                .unwrap()
-                .len(),
-            20
-        );
-    }
-    #[tokio::test]
-    async fn failed_track_restores_events_costs_usage_and_headers() {
-        for failure in ["closed", "missing_lane", "signing"] {
-            let lane = ResponseLane::new();
-            let (mut reporter, _) = reporter(Some(lane.clone()));
-            analytics(&reporter);
-            cost_analytics(&reporter);
-            reporter.track("ok", None, Default::default()).unwrap();
-            reporter.cost("a", cost_options()).unwrap();
-            reporter
-                .report(vec![Usage::meter("calls").value("calls", 1)])
-                .await
-                .unwrap();
-            let previous_events = lock(&reporter.state).events.clone();
-            let previous_costs = lock(&reporter.state).costs.clone();
-            let previous_usage = serde_json::to_value(&lock(&reporter.state).stamped).unwrap();
-            let previous_headers = lock(&lane.0).headers.clone();
-            match failure {
-                "closed" => {
-                    let _ = lane.close();
-                }
-                "missing_lane" => {
-                    Arc::get_mut(&mut reporter).unwrap().lane = None;
-                }
-                _ => {
-                    Arc::get_mut(&mut reporter).unwrap().secret_key.clear();
-                }
-            }
-            let error = reporter
-                .track("late", None, Default::default())
-                .unwrap_err();
-            assert_eq!(
-                error.code,
-                crate::events::ProductEventErrorCode::InvalidBatch,
-                "{failure}"
-            );
-            assert_eq!(
-                error.message,
-                if failure == "signing" {
-                    "Event headers could not be stamped; await track() before sending the response and check the signing secret."
-                } else {
-                    "track() requires an open response on a runtime-verified context; await it before sending headers, or use events.sign() and events.send() for background events."
-                }
-            );
-            let state = lock(&reporter.state);
-            assert_eq!(state.events, previous_events, "{failure}");
-            assert_eq!(state.costs, previous_costs, "{failure}");
-            assert_eq!(
-                serde_json::to_value(&state.stamped).unwrap(),
-                previous_usage,
-                "{failure}"
-            );
-            assert!(!state.warning.has_pending_analytics(), "{failure}");
-            if failure != "closed" {
-                assert_eq!(lock(&lane.0).headers, previous_headers, "{failure}");
-            }
-        }
-    }
-    #[test]
-    fn tracking_after_headers_and_finish_warns_exactly_once() {
-        let lane = ResponseLane::new();
-        let (reporter, _) = reporter(Some(lane.clone()));
-        let warnings = analytics(&reporter);
-        let _ = lane.close();
-        assert!(reporter.track("ok", None, Default::default()).is_err());
-        assert!(reporter.track("ok", None, Default::default()).is_err());
-        reporter.warn_events();
-        assert_eq!(warnings.load(std::sync::atomic::Ordering::SeqCst), 0);
+            .map(|event| event[names::NAME].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["before.usage", "after.usage", "after.headers"]);
     }
 
     fn meter(reporter: &Arc<Reporter>) -> StreamMeter {
@@ -1920,6 +1726,7 @@ mod tests {
             "/".into(),
             None,
             deliver,
+            Arc::new(|_| {}),
         ));
         let meter = meter(&reporter);
         meter.add(Usage::meter("tokens").value("n", 1)).unwrap();
@@ -1944,5 +1751,54 @@ mod tests {
         );
         assert!(header(&lane, "x-fs-metering").contains(r#""tokens":5"#));
         assert!(lock(&delivered).is_empty());
+    }
+
+    #[tokio::test]
+    async fn properties_never_fail_a_report() {
+        let (mut reporter, delivered) = reporter(None);
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&warnings);
+        Arc::get_mut(&mut reporter).unwrap().warn =
+            Arc::new(move |message: &str| lock(&sink).push(message.to_owned()));
+        reporter
+            .report(vec![Usage::meter("tokens")
+                .value("input", 5)
+                .property("region", "eu")
+                .property("cached", true)
+                .property("Bad Name", "x")
+                .property("long", "x".repeat(65))])
+            .await
+            .unwrap();
+        let sent = lock(&delivered);
+        let properties = serde_json::to_value(&sent[0].0[0].properties).unwrap();
+        assert_eq!(
+            properties,
+            serde_json::json!({"cached": true, "region": "eu"})
+        );
+        let warnings = lock(&warnings);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("properties \"Bad Name\", \"long\"."));
+    }
+
+    #[tokio::test]
+    async fn stream_properties_describe_the_whole_stream() {
+        let (reporter, delivered) = reporter(None);
+        let spawn: Spawn = Arc::new(|future| {
+            tokio::spawn(future);
+        });
+        let meter = StreamMeter::new(reporter, spawn, None);
+        let tokens = |quantity| Usage::meter("tokens").value("input", quantity);
+        meter.add(tokens(5).property("region", "eu")).unwrap();
+        meter
+            .add(tokens(2).property("region", "us").property("done", true))
+            .unwrap();
+        meter.end().await.unwrap();
+        let sent = lock(&delivered);
+        assert_eq!(sent[0].0.len(), 1);
+        assert_eq!(sent[0].0[0].values["input"], 7);
+        assert_eq!(
+            serde_json::to_value(&sent[0].0[0].properties).unwrap(),
+            serde_json::json!({"done": true, "region": "us"})
+        );
     }
 }

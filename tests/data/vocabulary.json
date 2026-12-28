@@ -211,8 +211,7 @@
   },
   "analyticsLimits": {
     "productEvents": {
-      "inBandCount": 20,
-      "inBandBytes": 8192,
+      "reportCount": 20,
       "batchCount": 500,
       "batchBytes": 262144,
       "nameChars": 64,

@@ -63,7 +63,7 @@ Or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-farthershore-backend = { version = "0.4", features = ["axum"] }
+farthershore-backend = { version = "0.5", features = ["axum"] }
 ```
 
 | Feature      | Enables                                                                       | Default |
@@ -249,6 +249,11 @@ A request uses exactly one transport. Pass every measurement for a request to
 one `report` call, as an array, so they are recorded together. A request
 carries at most 50 measurements in all.
 
+To break usage down in analytics by something you do not price by, add
+`.property("region", "eu")` or `.property("cached", true)`. Properties are
+booleans or text of up to 64 bytes on one line, up to 3 on a measurement. They
+need a meter and values, and no declaration.
+
 **Units only.** For a route whose cost your backend reports in the business's
 usage unit, report the units with no meter, as an exact decimal string:
 
@@ -351,14 +356,123 @@ Any verified request of that customer has the right `report_url`. The amount is
 the same `Usage` a request reports. It is drawn from the same balance and
 counted against the same limits as the customer's requests. The work has already
 happened, so a report is counted even when nothing is left, and `stop` tells you
-to end the work. Dropping the future does not cancel the report: it is
-delivered by its own task. `stop_reason` is a `BackgroundUsageStopReason`. The work can
+to end the work. Await it: nothing is sent until you do. A report that has
+started is not cancelled when the future is dropped: it is delivered by its own
+task. `stop_reason` is a `BackgroundUsageStopReason`. The work can
 only stop when a report is answered, so report often.
 
 `ReportError::NotRecorded` means the usage is not confirmed. When its `status` is
 `None`, 429 or 5xx, report it again with the same `event_id`, within 7 days of
 `occurred_at`: the same `event_id` never counts twice. Any other status is a
 refusal: keep the report and fix its cause first.
+
+### Analytics events
+
+Usage is what you bill. An event is anything else worth counting: an export, a
+search, a failed import. Track it from a handler and chart it later. Events are
+never billed and need no declaration in your business.
+
+```rust,no_run
+use farthershore_backend::{Caller, EventProperties};
+
+fn exported(fs: &Caller, pages: u64) {
+    fs.track(
+        "report.exported",
+        EventProperties::new().set("format", "pdf").set("pages", pages),
+    );
+}
+```
+
+A name is lowercase words joined by dots. The properties describe the event:
+up to 8 values, each a number, a boolean or up to 64 bytes of text on one line,
+under names of lowercase letters, digits and `_`. Group and filter by text; sum
+numbers.
+
+`track` can never break a request. It returns nothing and never panics: an
+event or a property that cannot be recorded is left out, and a warning says
+which and why. Warnings go to the `log` crate, so install a logger or set
+[`on_warning`](#configuration) to see them.
+
+The SDK sends the event to Farther Shore in the background. Your response
+never waits for it. Nothing about the response changes that: the event is sent
+whether or not the request reports usage, when the handler fails, and when the
+caller has gone away. On the client, `fs.flush(..)` waits for every event being
+sent when it is called, and `fs.shutdown()` for every event still being sent.
+On a host that freezes your code once it has answered, do the handler's work in
+a function of its own, then flush on its result before the handler returns: see
+[Hosts that freeze after the response](#hosts-that-freeze-after-the-response).
+
+The event is recorded for the customer who made the request. A request with no
+customer records none, and a warning says so.
+
+Work with no request behind it, such as a nightly job, tracks with the client's
+`fs.track` and the two values you saved from the customer's request, as
+background usage does. Await it: nothing is sent until you do, and it returns
+once Farther Shore has the event.
+
+```rust,no_run
+use std::time::SystemTime;
+
+use farthershore_backend::{AnalyticsEvent, Client, EventProperties};
+
+/// Saved from the request that started the job.
+struct Export {
+    id: String,
+    /// `fs.claims().subscriber_id.clone()?`: `None` when the request names no
+    /// customer.
+    subscriber_id: String,
+    /// `fs.report_url().to_owned()`
+    report_url: String,
+    finished_at: SystemTime,
+}
+
+async fn export_finished(fs: &Client, job: Export, rows: u64) {
+    fs.track(AnalyticsEvent {
+        subscriber_id: job.subscriber_id,
+        report_url: job.report_url,
+        name: "export.finished".to_owned(),
+        properties: EventProperties::new().set("format", "csv").set("rows", rows),
+        // The same on every retry, so a retried job records the event once.
+        dedupe_key: Some(job.id),
+        at: Some(job.finished_at),
+    })
+    .await;
+}
+```
+
+A dedupe key is the same on every retry: the same name and key for the same
+customer records it once. Two customers can use the same key, and an empty key
+is no key. With a key, also pass the time the event happened, so a retry on a
+later day is not counted again on that day. In a request, `track_with_options`
+takes both:
+
+```rust,no_run
+use std::time::SystemTime;
+
+use farthershore_backend::{Caller, EventProperties, TrackOptions};
+
+fn imported(fs: &Caller, upload_id: &str, received_at: SystemTime) {
+    fs.track_with_options(
+        "import.finished",
+        EventProperties::new().set("source", "csv"),
+        // A retried import records the event once.
+        TrackOptions::new().dedupe_key(upload_id).at(received_at),
+    );
+}
+```
+
+Only events from production are kept: an event from a preview is discarded,
+with no warning. An event appears in analytics about a minute after it is
+tracked:
+
+```sh
+farthershore analytics catalog fields my-business
+farthershore analytics query my-business --metric "event_count(name=report.exported)" --by property.format --grain none --last 7d
+```
+
+The first command lists every event and property you sent, each with a query
+that charts it. A breakdown or a filter by a property hides groups with fewer
+than five customers.
 
 ## Webhooks
 
@@ -880,7 +994,7 @@ does, under a root of its own, and records the usage your backend reports.
 
 ```toml
 [dev-dependencies]
-farthershore-backend = { version = "0.4", features = ["axum", "testing"] }
+farthershore-backend = { version = "0.5", features = ["axum", "testing"] }
 tower = { version = "0.5", features = ["util"] }
 ```
 
@@ -943,6 +1057,49 @@ let event = platform
     .preview("env_a", "pr-42", "feature/login")
     .sign();
 # let _ = (request, event);
+```
+
+**Analytics events.** Flush the client, then read the fake platform's tracked
+events. `platform.tracked()` lists each event your code sent once, with its
+customer (`subscriber_id`) and, for an event of a request, that request
+(`request_id`):
+
+```rust,no_run
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::{routing::post, Router};
+use farthershore_backend::axum::FartherShoreLayer;
+use farthershore_backend::testing::Platform;
+use farthershore_backend::{Caller, EventProperties, Method};
+use http::Request;
+use tower::ServiceExt;
+
+async fn search(fs: Caller) -> &'static str {
+    fs.track("search.empty", EventProperties::new().set("terms", 3));
+    "nothing found"
+}
+
+#[tokio::test]
+async fn an_empty_search_is_tracked() {
+    let platform = Platform::new();
+    let fs = platform.client();
+    let app = Router::new()
+        .route("/v1/searches", post(search))
+        .layer(FartherShoreLayer::new(fs.clone()));
+
+    let mut request = Request::post("/v1/searches").body(Body::empty()).unwrap();
+    let signed = platform.request(Method::POST, "/v1/searches");
+    request.headers_mut().extend(signed.member("org_1", "mem_1", &[]).sign());
+    app.oneshot(request).await.unwrap();
+
+    assert!(fs.flush(Duration::from_secs(5)).await);
+    let events = platform.tracked();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].name, "search.empty");
+    assert_eq!(events[0].properties, EventProperties::new().set("terms", 3));
+    assert_eq!(events[0].subscriber_id, "org_1");
+}
 ```
 
 `platform.client()` and `platform.client_builder()` trust the fake platform's
@@ -1096,24 +1253,46 @@ async fn complete(fs: Caller) -> Body {
 }
 ```
 
+- **An analytics event needs delivering too.** Every tracked event is sent in
+  the background, which a frozen process does not finish. Flush before the
+  handler returns, whether it succeeded or failed, as shown below.
 - **Do not report from a task that outlives the response** on such a host,
-  and await every `report_background_usage` call before you return.
+  and await every `report_background_usage` and `Client::track` call before
+  you return.
 - **Replay protection needs a shared `NonceStore`,** as for
   [replicas](#concurrency-and-deployment): every instance is its own process.
-- **`fs.flush(timeout)` waits for whatever is still being delivered** and
-  leaves the client open for the next invocation. Await it as the last step
-  before you hand the response to the host. It returns `false` if deliveries
-  were still in flight after `timeout`:
+- **`fs.flush(timeout)` waits for the events and the usage being delivered
+  when it is called**, and leaves the client open for the next invocation. It
+  waits for nothing that starts later, and not for a response to finish, so a
+  handler can await it. It returns `false` if those deliveries were still in
+  flight after `timeout`.
+- **Flush when the handler fails too.** Do the handler's work in a function
+  of its own and flush after it, whatever it returned. In a handler `fs` is
+  the request, so take the client from your state:
 
 ```rust,no_run
 use std::time::Duration;
 
-use farthershore_backend::Client;
+use axum::extract::State;
+use axum::http::StatusCode;
+use farthershore_backend::{Caller, Client, EventProperties};
 
-async fn before_the_invocation_ends(fs: &Client) {
-    if !fs.flush(Duration::from_secs(5)).await {
-        eprintln!("usage was still being delivered");
+async fn search(
+    State(client): State<Client>,
+    fs: Caller,
+) -> Result<&'static str, StatusCode> {
+    let answer = find(&fs).await;
+    // Runs whatever `find` returned: the event is delivered before the host
+    // can freeze.
+    if !client.flush(Duration::from_secs(5)).await {
+        eprintln!("usage or events were still being delivered");
     }
+    answer
+}
+
+async fn find(fs: &Caller) -> Result<&'static str, StatusCode> {
+    fs.track("search.empty", EventProperties::new());
+    Err(StatusCode::NOT_FOUND)
 }
 ```
 

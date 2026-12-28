@@ -1600,7 +1600,6 @@ async fn usage_stamped_on_headers_that_were_never_sent_is_delivered_instead() {
 #[tokio::test]
 async fn a_request_with_nothing_left_to_report_starts_no_background_work() {
     use crate::integration::ResponseGuard;
-    use std::sync::atomic::Ordering::SeqCst;
     let platform = Platform::new();
     let fs = platform.client();
     let (verified, _lane) = verified_with_lane(&platform, &fs).await;
@@ -1611,26 +1610,19 @@ async fn a_request_with_nothing_left_to_report_starts_no_background_work() {
         .unwrap();
     assert!(!guard.headers().is_empty());
     drop(guard);
-    assert_eq!(
-        fs.shared.pending.load(SeqCst),
-        0,
-        "a task was spawned for a finished request"
-    );
+    let idle = || lock(&fs.shared.in_flight).is_idle();
+    assert!(idle(), "a task was spawned for a finished request");
 
     let (verified, _lane) = verified_with_lane(&platform, &fs).await;
     drop(ResponseGuard::new(&verified));
-    assert_eq!(fs.shared.pending.load(SeqCst), 0);
+    assert!(idle());
 
     let (verified, _lane) = verified_with_lane(&platform, &fs).await;
     let guard = ResponseGuard::new(&verified);
     let untouched = verified.meter_stream();
     drop(untouched);
     drop(guard);
-    assert_eq!(
-        fs.shared.pending.load(SeqCst),
-        0,
-        "an empty meter started a task"
-    );
+    assert!(idle(), "an empty meter started a task");
 }
 
 #[tokio::test]
@@ -1660,6 +1652,68 @@ async fn usage_that_cannot_ride_the_response_head_is_logged_not_dropped_silently
         lock(&warnings)[0],
         "stream usage was not recorded: not_recorded"
     );
+}
+
+/// What one request sends on its headers and logs, when `usage` is reported
+/// at once or added to its stream meter.
+async fn stamped_and_warned(usage: Vec<Usage>, streamed: bool) -> (Value, Vec<String>) {
+    let platform = Platform::new();
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&warnings);
+    let fs = platform
+        .client_builder()
+        .on_warning(move |message| lock(&sink).push(message.to_owned()))
+        .build()
+        .unwrap();
+    let (verified, lane) = verified_with_lane(&platform, &fs).await;
+    let result = if streamed {
+        let meter = verified.meter_stream();
+        for entry in usage {
+            meter.add(entry).unwrap();
+        }
+        meter.end().await
+    } else {
+        verified.report(usage).await
+    };
+    assert_eq!(result.unwrap().transport, Transport::ResponseHeaders);
+    let headers = to_map(lane.close());
+    let payload = serde_json::from_str(headers["x-fs-metering"].to_str().unwrap()).unwrap();
+    let warnings = lock(&warnings).clone();
+    (payload, warnings)
+}
+
+#[tokio::test]
+async fn properties_beside_units_alone_are_one_warning() {
+    let units = || Usage::default().units_consumed("credits", "7.5");
+    for streamed in [false, true] {
+        let (plain, silent) = stamped_and_warned(vec![units()], streamed).await;
+        assert_eq!(plain["unitsConsumed"], json!({ "credits": "7.5" }));
+        assert!(silent.is_empty(), "{silent:?}");
+        let described = units().property("region", "eu");
+        let (reported, warnings) = stamped_and_warned(vec![described], streamed).await;
+        assert_eq!(reported, plain, "the report is unchanged");
+        assert_eq!(
+            warnings,
+            ["a usage report left out its properties: they describe a measurement, so they need a meter and values. The usage was reported."]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stream_puts_the_properties_of_units_on_its_measurement() {
+    let added = vec![
+        Usage::default()
+            .units_consumed("credits", "7.5")
+            .property("region", "eu"),
+        Usage::meter("tokens").value("n", 1),
+    ];
+    let (reported, warnings) = stamped_and_warned(added, true).await;
+    assert_eq!(
+        reported["measurements"][0]["properties"],
+        json!({ "region": "eu" })
+    );
+    assert_eq!(reported["unitsConsumed"], json!({ "credits": "7.5" }));
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 #[tokio::test]
@@ -3273,16 +3327,22 @@ async fn panicking_warning_preserves_response_guard_abandoned_usage() {
         .unwrap();
     let (ctx, _) = verified_with_lane(&platform, &fs).await;
     let guard = ResponseGuard::new(&ctx);
-    ctx.track("pending", None).unwrap();
+    // The property is left out, which is the warning that panics.
+    ctx.track("pending", EventProperties::new().set("Left_out", 1));
     ctx.report(Usage::meter("calls").value("calls", 1))
         .await
         .unwrap();
-    // Ensure analytics are pending when the stamped usage is abandoned.
+    // The headers with the usage are abandoned.
     drop(guard);
     fs.shutdown().await;
     assert_eq!(warnings.load(Ordering::SeqCst), 1);
     assert_eq!(platform.reports().len(), 1);
     assert_eq!(platform.reports()[0].usage["calls"]["calls"], 1);
+    // The event went on a call of its own.
+    let tracked = platform.tracked();
+    assert_eq!(tracked.len(), 1);
+    assert_eq!(tracked[0].name, "pending");
+    assert!(tracked[0].properties.is_empty());
 }
 
 #[tokio::test]
@@ -3299,7 +3359,8 @@ async fn panicking_warning_preserves_stream_finish_submission() {
         .build()
         .unwrap();
     let (ctx, lane) = verified_with_lane(&platform, &fs).await;
-    ctx.track("pending", None).unwrap();
+    // The property is left out, which is the warning that panics.
+    ctx.track("pending", EventProperties::new().set("Left_out", 1));
     ctx.meter_stream()
         .add(Usage::meter("calls").value("calls", 1))
         .unwrap();
@@ -3310,6 +3371,9 @@ async fn panicking_warning_preserves_stream_finish_submission() {
     assert_eq!(warnings.load(Ordering::SeqCst), 1);
     assert_eq!(platform.reports().len(), 1);
     assert_eq!(platform.reports()[0].usage["calls"]["calls"], 1);
+    // The event went on a call of its own, once.
+    assert_eq!(platform.tracked().len(), 1);
+    assert_eq!(platform.tracked()[0].name, "pending");
 }
 
 /// Passes every call on to the test platform, and keeps what was sent.

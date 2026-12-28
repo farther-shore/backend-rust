@@ -11,6 +11,8 @@ struct Harness {
     pending: Vec<Pending>,
     warnings: Arc<Mutex<Vec<String>>>,
     deliveries: Arc<Mutex<Vec<Value>>>,
+    /// The events the reporter sent, one call apiece.
+    posted: Arc<Mutex<usize>>,
     header: Value,
 }
 impl Harness {
@@ -18,6 +20,8 @@ impl Harness {
         let lane = ResponseLane::new();
         let deliveries = Arc::new(Mutex::new(Vec::new()));
         let sends = deliveries.clone();
+        let posted = Arc::new(Mutex::new(0));
+        let sent = posted.clone();
         let reporter = Arc::new(Reporter::new(
             "secret".into(),
             "POST".into(),
@@ -27,24 +31,18 @@ impl Harness {
                 lock(&sends).push(json!({"measurements": measurements, "unitsConsumed": units}));
                 Box::pin(async { Ok(()) })
             }),
+            Arc::new(move |_| *lock(&sent) += 1),
         ));
         let warnings = Arc::new(Mutex::new(Vec::new()));
-        for costs in [false, true] {
-            let sink = warnings.clone();
-            let warn: Arc<dyn Fn(&str) + Send + Sync> =
-                Arc::new(move |_| lock(&sink).push(if costs { "costs" } else { "events" }.into()));
-            if costs {
-                reporter.configure_costs(warn);
-            } else {
-                reporter.configure_events(warn);
-            }
-        }
+        let sink = warnings.clone();
+        reporter.configure_costs(Arc::new(move |_| lock(&sink).push("costs".into())));
         Self {
             reporter,
             lane,
             pending: vec![],
             warnings,
             deliveries,
+            posted,
             header: Value::Null,
         }
     }
@@ -53,15 +51,13 @@ impl Harness {
         let mut cx = Context::from_waker(waker);
         let mut outcome = "ok";
         match op {
-            "track" | "cost" => {
-                let failed = if op == "track" {
-                    self.reporter.track("ok", None, Default::default()).is_err()
-                } else {
-                    self.reporter
-                        .cost("a", crate::costs::CostOptions::default().amount("1", "USD"))
-                        .is_err()
-                };
-                if failed {
+            "track" => {
+                let properties = crate::properties::EventProperties::new();
+                self.reporter.track("ok", &properties, Default::default());
+            }
+            "cost" => {
+                let cost = crate::costs::CostOptions::default().amount("1", "USD");
+                if self.reporter.cost("a", cost).is_err() {
                     outcome = crate::events::ProductEventErrorCode::InvalidBatch.as_str();
                 }
             }
@@ -89,7 +85,7 @@ impl Harness {
             "headers_close" => lock(&self.lane.0).closed = true,
             "finish" => {
                 lock(&self.lane.0).closed = true;
-                self.reporter.warn_events();
+                self.reporter.warn_costs();
             }
             "stamp_failure_next" => lock(&self.lane.0).fail_next_stamp = true,
             _ => panic!("unknown op {op}"),
@@ -109,7 +105,13 @@ impl Harness {
             ReporterPhase::Finalized => "finalized",
         };
         let count = |key: &str| self.header[key].as_array().map_or(0, Vec::len);
-        json!({"phase":phase,"outcome":outcome,"header":!self.header.is_null(),"usage":count("measurements"),"events":count(names::EVENTS),"costs":count(names::COSTS),"token":lane.headers.iter().any(|(k,_)| k == names::HEADER_METERING_TOKEN),"deliveries":lock(&self.deliveries).len(),"deliveryAnalytics":lock(&self.deliveries).iter().map(|body| body[names::EVENTS].as_array().map_or(0, Vec::len) + body[names::COSTS].as_array().map_or(0, Vec::len)).sum::<usize>(),"warnings":*lock(&self.warnings)})
+        let analytics = |body: &Value| {
+            let count = |key: &str| body[key].as_array().map_or(0, Vec::len);
+            usize::from(count(names::EVENTS) + count(names::COSTS) > 0)
+        };
+        let delivery_analytics = lock(&self.deliveries).iter().map(analytics).sum::<usize>()
+            + usize::from(count(names::EVENTS) > 0);
+        json!({"phase":phase,"outcome":outcome,"header":!self.header.is_null(),"usage":count("measurements"),"costs":count(names::COSTS),"eventsPosted":*lock(&self.posted),"token":lane.headers.iter().any(|(k,_)| k == names::HEADER_METERING_TOKEN),"deliveries":lock(&self.deliveries).len(),"deliveryAnalytics":delivery_analytics,"warnings":*lock(&self.warnings)})
     }
 }
 #[tokio::test]
@@ -134,10 +136,11 @@ async fn shared_reporter_phase_vectors() {
 struct Model {
     phase: usize,
     closed: bool,
-    held: [usize; 2],
-    stamped: [usize; 3],
+    held: usize,
+    posted: usize,
+    stamped: [usize; 2],
     warnings: Vec<&'static str>,
-    warned: [bool; 2],
+    warned: bool,
     deliveries: usize,
     fail: bool,
 }
@@ -145,17 +148,18 @@ impl Model {
     fn step(&mut self, op: &str) -> Value {
         let mut outcome = "ok";
         match op {
-            "track" | "cost" => {
-                let kind = usize::from(op == "cost");
+            // A tracked event goes on its own call, whatever the phase.
+            "track" => self.posted += 1,
+            "cost" => {
                 if self.closed || self.phase > 1 {
                     outcome = crate::events::ProductEventErrorCode::InvalidBatch.as_str();
                 } else if self.phase == 1 && self.fail {
                     self.fail = false;
                     outcome = crate::events::ProductEventErrorCode::InvalidBatch.as_str();
                 } else {
-                    self.held[kind] += 1;
+                    self.held += 1;
                     if self.phase == 1 {
-                        self.stamped[kind + 1] = self.held[kind];
+                        self.stamped[1] = self.held;
                     }
                 }
             }
@@ -173,7 +177,7 @@ impl Model {
                         }
                     } else {
                         self.phase = 1;
-                        self.stamped = [self.stamped[0] + 1, self.held[0], self.held[1]];
+                        self.stamped = [self.stamped[0] + 1, self.held];
                     }
                 } else if self.phase == 1 || self.phase == 3 {
                     outcome = "report_failed";
@@ -192,7 +196,7 @@ impl Model {
                 self.closed = true;
                 self.warn();
                 if self.phase != 1 {
-                    self.held = [0, 0];
+                    self.held = 0;
                 }
             }
             "stamp_failure_next" => self.fail = true,
@@ -200,15 +204,13 @@ impl Model {
         }
         json!({"phase":(["open","stamped","post_stream_pending","finalized"][self.phase]),
             "outcome":outcome,"header":self.stamped[0]>0,"usage":self.stamped[0],
-            "events":self.stamped[1],"costs":self.stamped[2],"token":self.stamped[0]>0,
+            "costs":self.stamped[1],"eventsPosted":self.posted,"token":self.stamped[0]>0,
             "deliveries":self.deliveries,"deliveryAnalytics":0,"warnings":self.warnings})
     }
     fn warn(&mut self) {
-        for (i, name) in ["events", "costs"].iter().enumerate() {
-            if self.held[i] > self.stamped[i + 1] && !self.warned[i] {
-                self.warnings.push(name);
-                self.warned[i] = true;
-            }
+        if self.held > self.stamped[1] && !self.warned {
+            self.warnings.push("costs");
+            self.warned = true;
         }
     }
 }
@@ -255,6 +257,7 @@ async fn pending_reports_join_one_delivery_and_share_failure() {
             lock(&captured).push(measurements.len());
             Box::pin(async { Err(ReportError::not_recorded("transport refused")) })
         }),
+        Arc::new(|_| {}),
     );
     let (first, second) = tokio::join!(
         reporter.report(vec![Usage::meter("calls").value("calls", 1)]),

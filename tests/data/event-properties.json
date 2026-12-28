@@ -1,0 +1,175 @@
+{
+  "version": 1,
+  "about": "What ctx.track() keeps of an event's properties. An event stores up to 8, taken in name order (by UTF-16 code unit) from those that can be stored: the name is ^[a-z][a-z0-9_]{0,63}$ and the value a finite number, a boolean, or text of 1 to 64 UTF-8 bytes with no control character (U+0000 to U+001F, U+007F). stored is null when nothing is kept. dropped lists what is left out, in name order; properties that are not an object are dropped whole as [\"properties\"]. Nothing here fails: the event is tracked with what is kept and a warning names what is not. A case without properties passes none.",
+  "cases": [
+    {
+      "name": "numbers, booleans and text are kept, in name order",
+      "properties": {
+        "pages": 12,
+        "format": "pdf",
+        "shared": true,
+        "ratio": 0.25,
+        "delta": -3
+      },
+      "stored": {
+        "delta": -3,
+        "format": "pdf",
+        "pages": 12,
+        "ratio": 0.25,
+        "shared": true
+      },
+      "dropped": []
+    },
+    {
+      "name": "no properties",
+      "stored": null,
+      "dropped": []
+    },
+    {
+      "name": "null properties",
+      "properties": null,
+      "stored": null,
+      "dropped": []
+    },
+    {
+      "name": "an empty object",
+      "properties": {},
+      "stored": null,
+      "dropped": []
+    },
+    {
+      "name": "the ninth property by name is left out",
+      "properties": {
+        "i": 9,
+        "h": 8,
+        "g": 7,
+        "f": 6,
+        "e": 5,
+        "d": 4,
+        "c": 3,
+        "b": 2,
+        "a": 1
+      },
+      "stored": {
+        "a": 1,
+        "b": 2,
+        "c": 3,
+        "d": 4,
+        "e": 5,
+        "f": 6,
+        "g": 7,
+        "h": 8
+      },
+      "dropped": ["i"]
+    },
+    {
+      "name": "a property that cannot be stored does not take a place",
+      "properties": {
+        "a": "",
+        "b": 2,
+        "c": 3,
+        "d": 4,
+        "e": 5,
+        "f": 6,
+        "g": 7,
+        "h": 8,
+        "i": 9
+      },
+      "stored": {
+        "b": 2,
+        "c": 3,
+        "d": 4,
+        "e": 5,
+        "f": 6,
+        "g": 7,
+        "h": 8,
+        "i": 9
+      },
+      "dropped": ["a"]
+    },
+    {
+      "name": "names are lowercase letters, digits and underscores, starting with a letter",
+      "properties": {
+        "Format": "pdf",
+        "1st": "x",
+        "plan.tier": "pro",
+        "with space": "x",
+        "": "x",
+        "_hidden": "x",
+        "snake_case_2": "ok"
+      },
+      "stored": {
+        "snake_case_2": "ok"
+      },
+      "dropped": ["", "1st", "Format", "_hidden", "plan.tier", "with space"]
+    },
+    {
+      "name": "a name of 64 characters is kept and 65 is not",
+      "properties": {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 1,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 1
+      },
+      "stored": {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 1
+      },
+      "dropped": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ]
+    },
+    {
+      "name": "text is at most 64 UTF-8 bytes",
+      "properties": {
+        "fits": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "over": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "wide_fits": "日日日日日日日日日日日日日日日日日日日日日",
+        "wide_over": "日日日日日日日日日日日日日日日日日日日日日日"
+      },
+      "stored": {
+        "fits": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "wide_fits": "日日日日日日日日日日日日日日日日日日日日日"
+      },
+      "dropped": ["over", "wide_over"]
+    },
+    {
+      "name": "empty text and control characters are left out",
+      "properties": {
+        "empty": "",
+        "tab": "a\tb",
+        "newline": "a\nb",
+        "del": "ab",
+        "plain": "a b"
+      },
+      "stored": {
+        "plain": "a b"
+      },
+      "dropped": ["del", "empty", "newline", "tab"]
+    },
+    {
+      "name": "nested values and null are left out",
+      "properties": {
+        "list": [1],
+        "object": {
+          "a": 1
+        },
+        "nothing": null,
+        "kept": false
+      },
+      "stored": {
+        "kept": false
+      },
+      "dropped": ["list", "nothing", "object"]
+    },
+    {
+      "name": "properties that are a list are left out whole",
+      "properties": ["pdf"],
+      "stored": null,
+      "dropped": ["properties"]
+    },
+    {
+      "name": "properties that are text are left out whole",
+      "properties": "pdf",
+      "stored": null,
+      "dropped": ["properties"]
+    }
+  ]
+}

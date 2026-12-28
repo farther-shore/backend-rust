@@ -215,8 +215,7 @@ fn analytics_limits_match_shared_vocabulary() {
     assert_eq!(
         expected["analyticsLimits"]["productEvents"],
         serde_json::json!({
-            "inBandCount": PRODUCT_EVENT_IN_BAND_COUNT,
-            "inBandBytes": PRODUCT_EVENT_IN_BAND_BYTES,
+            "reportCount": PRODUCT_EVENT_REPORT_COUNT,
             "batchCount": PRODUCT_EVENT_BATCH_COUNT,
             "batchBytes": PRODUCT_EVENT_BATCH_BYTES,
             "nameChars": PRODUCT_EVENT_NAME_CHARS,

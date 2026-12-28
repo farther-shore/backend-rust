@@ -494,11 +494,8 @@ macro_rules! analytics_serde {
 analytics_serde!(ProductEventErrorCode);
 analytics_serde!(ProductCostErrorCode);
 
-/// Shared analytics limit: inBandCount.
-pub const PRODUCT_EVENT_IN_BAND_COUNT: usize = 20;
-
-/// Shared analytics limit: inBandBytes.
-pub const PRODUCT_EVENT_IN_BAND_BYTES: usize = 8192;
+/// Shared analytics limit: reportCount.
+pub const PRODUCT_EVENT_REPORT_COUNT: usize = 20;
 
 /// Shared analytics limit: batchCount.
 pub const PRODUCT_EVENT_BATCH_COUNT: usize = 500;

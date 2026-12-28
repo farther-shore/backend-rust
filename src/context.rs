@@ -4,8 +4,10 @@ use std::time::{Duration, SystemTime};
 
 use crate::claims::{Principal, SignedContext, Subject};
 use crate::error::Error;
+use crate::events::TrackOptions;
 use crate::permissions::permission_satisfies;
 use crate::platform::Environment;
+use crate::properties::EventProperties;
 use crate::shared::Shared;
 use crate::usage::{lock, ReportError, ReportResult, Reporter, StreamMeter, Usage};
 use crate::vocabulary::{CredentialKind, ErrorCode, MemberVia};
@@ -49,7 +51,6 @@ impl Context {
         reporter: Arc<Reporter>,
         stream_warning: Option<&'static str>,
     ) -> Self {
-        reporter.configure_events(Arc::clone(&shared.warn));
         reporter.configure_costs(Arc::clone(&shared.warn));
         Self(Arc::new(Inner {
             verified,
@@ -265,26 +266,78 @@ impl Context {
         self.0.reporter.cost(category, options)
     }
 
-    /// Tracks analytics with flat properties. Never records billable usage.
-    #[doc(hidden)]
-    pub fn track(
-        &self,
-        name: &str,
-        properties: Option<crate::events::Properties>,
-    ) -> Result<(), crate::events::ProductEventError> {
-        self.track_with_options(name, properties, crate::events::TrackOptions::default())
+    /// Records that something happened for this customer, for analytics: a
+    /// report was exported, a search found nothing.
+    ///
+    /// Events are analytics only. They are never billed and need no
+    /// declaration in your business. This never fails and never panics: an
+    /// event that cannot be recorded is dropped, and a warning in your logs
+    /// says why ([`ClientBuilder::on_warning`](crate::ClientBuilder::on_warning)).
+    ///
+    /// `name` is lowercase words joined by dots, such as `report.exported`.
+    /// `properties` holds up to 8 values that describe the event; one that
+    /// cannot be stored is left out with a warning and the event keeps the
+    /// rest.
+    ///
+    /// The SDK sends the event to Farther Shore in the background. Your
+    /// response never waits for it. Nothing about the response changes that:
+    /// the event is sent whether or not the request reports usage, when the
+    /// handler fails, and when the caller has gone away.
+    /// [`Client::flush`](crate::Client::flush) waits for every event being
+    /// sent when it is called, and
+    /// [`Client::shutdown`](crate::Client::shutdown) for every event still
+    /// being sent. On a host that freezes your code once it has answered, do
+    /// the work in a function of its own, then flush on its result before the
+    /// handler returns, so an event of a handler that fails is delivered too.
+    ///
+    /// The event is recorded for the customer who made the request. A
+    /// request with no customer records none, and a warning says so. Only
+    /// events from production are kept: an event from a preview is
+    /// discarded, with no warning.
+    ///
+    /// ```no_run
+    /// # fn example(fs: farthershore_backend::Context) {
+    /// use farthershore_backend::EventProperties;
+    ///
+    /// fs.track(
+    ///     "report.exported",
+    ///     EventProperties::new().set("format", "pdf").set("pages", 12),
+    /// );
+    /// # }
+    /// ```
+    ///
+    /// With no request, such as in a background job, use
+    /// [`Client::track`](crate::Client::track).
+    pub fn track(&self, name: &str, properties: EventProperties) {
+        self.track_with_options(name, properties, TrackOptions::default());
     }
-    /// Tracks analytics with an explicit timestamp or deduplication key.
-    #[doc(hidden)]
+
+    /// [`track`](Self::track) for an event that a retry must not record
+    /// twice, or that happened at another time than now. The same name and
+    /// dedupe key for the same customer records it once. With a dedupe key,
+    /// also pass the time the event happened, so a retry on a later day is
+    /// not counted again on that day.
+    ///
+    /// ```no_run
+    /// # use std::time::SystemTime;
+    /// # fn example(fs: farthershore_backend::Context, export_id: &str, finished_at: SystemTime) {
+    /// use farthershore_backend::{EventProperties, TrackOptions};
+    ///
+    /// // A retried export records the event once.
+    /// fs.track_with_options(
+    ///     "report.exported",
+    ///     EventProperties::new().set("format", "pdf"),
+    ///     TrackOptions::new().dedupe_key(export_id).at(finished_at),
+    /// );
+    /// # }
+    /// ```
     pub fn track_with_options(
         &self,
         name: &str,
-        properties: Option<crate::events::Properties>,
-        options: crate::events::TrackOptions,
-    ) -> Result<(), crate::events::ProductEventError> {
-        self.0
-            .reporter
-            .track(name, properties.map(serde_json::Value::Object), options)
+        properties: EventProperties,
+        options: TrackOptions,
+    ) {
+        self.0.reporter.track(name, &properties, options);
     }
 
     /// The meter for a response produced over time. Add to it as output is
@@ -331,7 +384,7 @@ impl Context {
             .as_ref()
             .is_none_or(|outcome| outcome.borrow().is_some());
         if settled && !self.0.reporter.has_abandoned() {
-            self.0.reporter.warn_events();
+            self.0.reporter.warn_costs();
             return;
         }
         let reporter = Arc::clone(&self.0.reporter);
@@ -357,7 +410,7 @@ impl Context {
             }
             None
         }));
-        self.0.reporter.warn_events();
+        self.0.reporter.warn_costs();
     }
 
     /// Drops the usage of a request whose handler failed before it answered:
@@ -391,7 +444,7 @@ impl Context {
 
     /// Counts this request's response as open until the result is dropped.
     pub(crate) fn hold(&self) -> crate::shared::Pending {
-        crate::shared::Pending::new(&self.0.shared)
+        crate::shared::Pending::open_response(&self.0.shared)
     }
 
     /// Ends the meter on the response headers when the response is complete

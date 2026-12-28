@@ -275,10 +275,7 @@ fn mixed_builder_pins_signed_bytes() {
         name: "job.done".into(),
         customer: "sub_1".into(),
         properties: None,
-        options: events::TrackOptions {
-            dedupe_key: Some("retry".into()),
-            ..Default::default()
-        },
+        options: events::TrackOptions::new().dedupe_key("retry"),
     };
     let cost = events::ProductCostInput {
         category: "inference.tokens".into(),
@@ -315,7 +312,9 @@ fn mixed_batches_preserve_all_optional_event_fields() {
         name: "job.done".into(),
         customer: "sub_1".into(),
         properties: Some(serde_json::from_value(json!({"ok": true, "count": 1.5})).unwrap()),
-        options: events::TrackOptions::default().dedupe_key("retry").at(123),
+        options: events::TrackOptions::default()
+            .dedupe_key("retry")
+            .at(std::time::UNIX_EPOCH + std::time::Duration::from_millis(123)),
     };
     let sign = |costs| {
         events::sign(

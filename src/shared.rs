@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -11,11 +11,12 @@ use crate::http_client::{Api, Clock, PlatformError};
 use crate::names;
 use crate::nonce::{NonceStore, RefreshLimiter};
 use crate::platform::{ConfigCache, Environment, EnvironmentSelector};
+use crate::post_stream::{LateUsage, PostStreamEvent};
 use crate::signing::Checker;
-use crate::usage::{BoxFuture, Measurement, PostStreamEvent, ReportError, Units};
+use crate::usage::{BoxFuture, Measurement, ReportError, Units};
 use crate::vocabulary::{ErrorCode, Transport};
 use crate::webhooks::Webhooks;
-use crate::wire;
+use crate::wire::{self, lock};
 
 const RUNTIME_DEADLINE: Duration = Duration::from_secs(5);
 const POST_STREAM_DEADLINE: Duration = Duration::from_secs(10);
@@ -40,10 +41,42 @@ pub(crate) struct Shared {
     pub config: Arc<ConfigCache>,
     pub limiter: RefreshLimiter,
     pub retry_delays: Vec<Duration>,
-    pub pending: AtomicUsize,
-    pub idle: Notify,
+    pub in_flight: Mutex<InFlight>,
+    /// Told each time something in flight finishes.
+    pub finished: Notify,
     pub runtime: OnceLock<Handle>,
     pub webhooks: Webhooks,
+}
+
+/// What `Client::flush` and `Client::shutdown` wait for.
+#[derive(Default)]
+pub(crate) struct InFlight {
+    /// How many sends have started: the number the next one takes.
+    started: u64,
+    /// The sends still in flight, by number.
+    sends: BTreeSet<u64>,
+    /// Responses still open, which may yet report stream usage.
+    responses: usize,
+}
+
+impl InFlight {
+    /// The number the next send takes. Every send in flight now has a lower
+    /// one.
+    pub(crate) fn started(&self) -> u64 {
+        self.started
+    }
+
+    /// Whether every send numbered below `number` has finished: `flush`
+    /// waits for this, and never for a response, so a handler can await it.
+    pub(crate) fn sent_before(&self, number: u64) -> bool {
+        self.sends.first().is_none_or(|oldest| *oldest >= number)
+    }
+
+    /// Whether nothing is in flight, a send or a response: `shutdown` waits
+    /// for this.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.sends.is_empty() && self.responses == 0
+    }
 }
 
 impl Shared {
@@ -87,35 +120,39 @@ impl Shared {
     /// The work runs on the runtime the client was built on, which outlives
     /// per-connection and per-worker runtimes.
     pub(crate) fn spawn(self: &Arc<Self>, future: BoxFuture<'static, ()>) {
-        let Some(handle) = self
-            .runtime
-            .get()
-            .cloned()
-            .or_else(|| Handle::try_current().ok())
-        else {
-            self.warn("background work could not start: no Tokio runtime is running");
-            return;
-        };
-        let pending = Pending::new(self);
-        handle.spawn(async move {
-            let _pending = pending;
+        self.spawn_warning(Box::pin(async move {
             future.await;
-        });
+            None
+        }));
     }
 
-    /// Publish the outcome and end shutdown accounting before builder logging.
+    /// As [`spawn`](Self::spawn), for work that ends in a warning.
     pub(crate) fn spawn_warning(
         self: &Arc<Self>,
         future: BoxFuture<'static, crate::usage::WarningOutcome>,
     ) {
+        if !self.start(future) {
+            self.warn("background work could not start: no Tokio runtime is running");
+        }
+    }
+
+    /// Starts work on the client's runtime and says nothing itself. `false`
+    /// when there is no runtime to start it on; a runtime that has stopped
+    /// drops the work too. Work that must not vanish in silence says so when
+    /// it is dropped.
+    ///
+    /// Publish the outcome and end shutdown accounting before builder logging.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        future: BoxFuture<'static, crate::usage::WarningOutcome>,
+    ) -> bool {
         let Some(handle) = self
             .runtime
             .get()
             .cloned()
             .or_else(|| Handle::try_current().ok())
         else {
-            self.warn("background work could not start: no Tokio runtime is running");
-            return;
+            return false;
         };
         let pending = Pending::new(self);
         handle.spawn(async move {
@@ -125,6 +162,7 @@ impl Shared {
                 crate::usage::safe_warn(&warn, &warning);
             }
         });
+        true
     }
 
     /// Posts what this process found out about itself. `Err` says why the
@@ -162,12 +200,11 @@ impl Shared {
     /// gateway signed into the request.
     pub(crate) async fn deliver_post_stream(
         &self,
-        report_url: &str,
-        request_id: &str,
-        subscription_id: Option<&str>,
+        request: &LateUsage,
         measurements: Vec<Measurement>,
         units: Option<Units>,
     ) -> Result<(), ReportError> {
+        let subscription_id = request.subscription_id.as_deref();
         let Some(subscription_id) = subscription_id.filter(|id| !id.is_empty()) else {
             return Err(ReportError::not_recorded(
                 "this request carries no subscription, so usage reported after the response starts cannot be attributed; report before the response starts",
@@ -183,11 +220,17 @@ impl Shared {
             return Err(ReportError::not_recorded("metering is not enabled"));
         }
         let event = PostStreamEvent::new(
-            request_id,
+            &request.request_id,
             subscription_id,
             new_nonce(),
             &measurements,
             units.as_ref(),
+        )
+        .of(
+            request.subscriber_id.as_deref(),
+            &request.route_id,
+            request.compiled_plan_id.as_deref(),
+            (self.clock)(),
         );
         for (meter, quantity) in &event.meters {
             if !metering.allowed_meters.is_empty() && !metering.allowed_meters.contains(meter) {
@@ -204,8 +247,13 @@ impl Shared {
         let body = serde_json::to_vec(&event)
             .map(Bytes::from)
             .map_err(|error| ReportError::not_recorded(error.to_string()))?;
-        self.deliver_usage(report_url, &metering.credential, body, |_| Some(()))
-            .await
+        self.deliver_usage(
+            &request.report_url,
+            &metering.credential,
+            body,
+            |_| Some(()),
+        )
+        .await
     }
 
     /// Posts one signed usage report until the platform answers it, and
@@ -272,10 +320,31 @@ impl Shared {
     }
 }
 
-/// Counts one unit of work `Client::shutdown` waits for, until it finishes
-/// or its runtime drops it: a background delivery, or a response that is
-/// still open and may yet report stream usage.
-pub(crate) struct Pending(Arc<Shared>);
+/// Whether the secret key may be sent to this address: it never travels in
+/// the clear, except to this machine.
+pub(crate) fn is_safe_address(address: &str) -> bool {
+    let Ok(uri) = address.parse::<http::Uri>() else {
+        return false;
+    };
+    let Some(host) = uri.host().filter(|host| !host.is_empty()) else {
+        return false;
+    };
+    if uri.scheme() == Some(&http::uri::Scheme::HTTPS) {
+        return true;
+    }
+    uri.scheme() == Some(&http::uri::Scheme::HTTP)
+        && matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// One unit of work `Client::shutdown` waits for, until it finishes or its
+/// runtime drops it: a send in the background, or a response that is still
+/// open and may yet report stream usage. `Client::flush` waits for the sends
+/// only.
+pub(crate) struct Pending {
+    shared: Arc<Shared>,
+    /// The number of a send. `None` for an open response.
+    send: Option<u64>,
+}
 
 impl std::fmt::Debug for Pending {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -284,17 +353,39 @@ impl std::fmt::Debug for Pending {
 }
 
 impl Pending {
+    /// A send in flight.
     pub(crate) fn new(shared: &Arc<Shared>) -> Self {
-        shared.pending.fetch_add(1, Ordering::SeqCst);
-        Self(Arc::clone(shared))
+        let mut in_flight = lock(&shared.in_flight);
+        let number = in_flight.started;
+        in_flight.started += 1;
+        in_flight.sends.insert(number);
+        Self {
+            shared: Arc::clone(shared),
+            send: Some(number),
+        }
+    }
+
+    /// A response that is still open.
+    pub(crate) fn open_response(shared: &Arc<Shared>) -> Self {
+        lock(&shared.in_flight).responses += 1;
+        Self {
+            shared: Arc::clone(shared),
+            send: None,
+        }
     }
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        if self.0.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.idle.notify_waiters();
+        let mut in_flight = lock(&self.shared.in_flight);
+        match self.send {
+            Some(number) => {
+                in_flight.sends.remove(&number);
+            }
+            None => in_flight.responses -= 1,
         }
+        drop(in_flight);
+        self.shared.finished.notify_waiters();
     }
 }
 

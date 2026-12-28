@@ -51,11 +51,13 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use serde_json::{json, Value};
 
-use crate::background_usage::format_rfc3339;
 use crate::client::ClientBuilder;
 use crate::http_client::{BoxError, HttpClient};
+use crate::instant::format_rfc3339;
 use crate::signing::issue::{self, Certificate};
 use crate::signing::{self, PlatformRoot, Purpose, SignedDelivery, SignedRequest as Signed};
+use crate::tracked::Tracked;
+pub use crate::tracked::TrackedEvent;
 use crate::usage::{lock, BoxFuture};
 use crate::vocabulary::{EnvironmentKind, ErrorCode, SubjectKind, WebhookEventType};
 use crate::{names, wire, Client};
@@ -215,6 +217,7 @@ struct Inner {
 struct State {
     config: Value,
     reports: Vec<Report>,
+    tracked: Tracked,
     failures: Vec<(PlatformCall, usize, StatusCode)>,
     calls: Vec<PlatformCall>,
     latency: Duration,
@@ -278,6 +281,7 @@ impl Platform {
                 state: Mutex::new(State {
                     config,
                     reports: Vec::new(),
+                    tracked: Tracked::default(),
                     failures: Vec::new(),
                     calls: Vec::new(),
                     latency: Duration::ZERO,
@@ -356,7 +360,29 @@ impl Platform {
         lock(&self.inner.state).reports.clone()
     }
 
-    /// Makes the next `count` usage deliveries fail with HTTP 503.
+    /// The analytics events the backend tracked, each with its customer and,
+    /// when a request tracked it, that request. One entry per event id: an
+    /// event sent twice is listed once, as the platform counts it. Each event
+    /// is a call of its own, so two events of one request can be listed in
+    /// either order.
+    ///
+    /// The SDK sends an event in the background, so flush the client first:
+    ///
+    /// ```
+    /// # use farthershore_backend::testing::Platform;
+    /// # use farthershore_backend::Client;
+    /// # use std::time::Duration;
+    /// # async fn example(platform: Platform, fs: Client) {
+    /// assert!(fs.flush(Duration::from_secs(1)).await);
+    /// assert_eq!(platform.tracked()[0].name, "report.exported");
+    /// # }
+    /// ```
+    pub fn tracked(&self) -> Vec<TrackedEvent> {
+        lock(&self.inner.state).tracked.list()
+    }
+
+    /// Makes the next `count` usage deliveries fail with HTTP 503. Analytics
+    /// events go to the same address, so they count too.
     pub fn fail_next_reports(&self, count: usize) {
         self.fail_next(PlatformCall::Usage, count, StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -508,6 +534,9 @@ impl Platform {
                 let Ok(event) = serde_json::from_slice::<Value>(body) else {
                     return invalid;
                 };
+                if Tracked::is_report(&event) {
+                    return state.tracked.receive(&event);
+                }
                 // The platform requires these, and records one report per
                 // request.
                 let present =

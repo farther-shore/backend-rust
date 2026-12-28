@@ -267,9 +267,11 @@ impl ResponseGuard {
     /// Call when the handler failed before it answered: its service returned
     /// an error that is answered as a `5xx`. The caller got no result, so the
     /// usage reported for the response and an open stream meter are dropped,
-    /// and nothing is delivered afterwards. A panic in the handler does the
-    /// same without this call. Does nothing once [`headers`](Self::headers)
-    /// was called.
+    /// and no usage is delivered afterwards. The analytics events the handler
+    /// tracked are sent all the same: they are never billed, and nothing
+    /// about the response changes them. A panic in the handler does the same
+    /// without this call. Does nothing once [`headers`](Self::headers) was
+    /// called.
     pub fn fail(&self) {
         self.context.discard_unsent();
     }

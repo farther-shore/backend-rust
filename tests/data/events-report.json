@@ -1,0 +1,279 @@
+{
+  "version": 1,
+  "about": "Analytics events, in every backend SDK. An event never rides a response header: each one is sent on its own call. The no-request track (Node fs.track, Go Client.Track, Python Client.track, Rust Client::track) takes the customer and the report address saved from one of the customer's requests, the event's name, and optionally properties, a time and a dedupe key. It POSTs `body` as compact JSON, keys in the order shown, to `reportUrl`, with `Authorization: Bearer <secret>`, `Content-Type: application/json`, `Accept: application/json` and `x-fs-metering-sig: <signature>`, the base64url HMAC-SHA256 of the exact body bytes under the secret key. Properties are first reduced as event-properties.json says; a warning names what is left out. The event id comes from the customer and the dedupe key as `dedupe` says; without a key it is a fresh ULID. An event a request tracked is sent the same way to the request's report address, at once and in the background: one track call is one call to the platform, and the handler does not wait for the answer. Its body also names `requestId`: see `fromRequest`. No events report names a route. Nothing about the response changes what happens to the event: whether it reported usage, had started, had finished, failed or lost its client. A request that names no customer cannot record an event: tracking sends nothing and warns once. Waiting for deliveries (Node fs.flush and fs.shutdown, and their like) covers every tracked event, awaited or not, and is safe inside a handler: a flush waits for the sends in flight when it is called and for none started later, and a shutdown waits until nothing is in flight. Tracking never fails the caller: every case in `dropped` sends nothing, returns normally and warns once, and every answer in `answers` returns normally and warns exactly when `recorded` is false. A case with a `reason` warns `track(\"<name>\") was not recorded: <reason>`: a refusal reads `the platform returned HTTP <status> <code>` and nothing after the code. A 429, a 5xx or no answer is sent again with the same bytes, as a usage report is.",
+  "secret": "fsrt_test_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "reportUrl": "https://acme.example/_fs/usage/reports",
+  "subscriberId": "sub_customer_1",
+  "tracked": [
+    {
+      "name": "an event with a name only",
+      "input": {
+        "name": "export.finished",
+        "dedupeKey": "job-1"
+      },
+      "body": {
+        "eventsVersion": 1,
+        "subscriberId": "sub_customer_1",
+        "events": [
+          {
+            "id": "0EV7XXF28CSMWNXR1D12SRDZBE",
+            "name": "export.finished"
+          }
+        ]
+      },
+      "signature": "fCnwCAqevZxNSAcBT5lS-J0R2D0vww1Y_UsDtZvbq54",
+      "leftOut": []
+    },
+    {
+      "name": "properties are sent in name order",
+      "input": {
+        "name": "export.finished",
+        "properties": {
+          "rows": 1200,
+          "format": "csv",
+          "scheduled": true
+        },
+        "dedupeKey": "job-2"
+      },
+      "body": {
+        "eventsVersion": 1,
+        "subscriberId": "sub_customer_1",
+        "events": [
+          {
+            "id": "60WEN3B2DNXM83PJ5G97WCBAFN",
+            "name": "export.finished",
+            "properties": {
+              "format": "csv",
+              "rows": 1200,
+              "scheduled": true
+            }
+          }
+        ]
+      },
+      "signature": "kNikENAKVBnD6VtvLKy8LL2OQ0TI_4QoCZod2IkFpuE",
+      "leftOut": []
+    },
+    {
+      "name": "a time is sent as milliseconds since 1970",
+      "input": {
+        "name": "sandbox.started",
+        "properties": {
+          "region": "eu"
+        },
+        "at": 1767225600000,
+        "dedupeKey": "box-9:start"
+      },
+      "body": {
+        "eventsVersion": 1,
+        "subscriberId": "sub_customer_1",
+        "events": [
+          {
+            "id": "5P855PJ8AB5BADBJ7YKF4X4NXN",
+            "name": "sandbox.started",
+            "at": 1767225600000,
+            "properties": {
+              "region": "eu"
+            }
+          }
+        ]
+      },
+      "signature": "4wAdLvtfF7Y3BQbMB1nadZFymANSrhD1Vo3c8UYV0LE",
+      "leftOut": []
+    },
+    {
+      "name": "properties that cannot be stored are left out and the event is sent",
+      "input": {
+        "name": "import.failed",
+        "properties": {
+          "reason": "timeout",
+          "Bad": 1,
+          "note": ""
+        },
+        "dedupeKey": "import-3"
+      },
+      "body": {
+        "eventsVersion": 1,
+        "subscriberId": "sub_customer_1",
+        "events": [
+          {
+            "id": "5C0D8XVQA1ZWYMSVMRX1D97GSX",
+            "name": "import.failed",
+            "properties": {
+              "reason": "timeout"
+            }
+          }
+        ]
+      },
+      "signature": "VS0pKzjAKgXDxTjQYt_-a_f9xgTZ0SB_sVQ4Ru4lYg8",
+      "leftOut": ["Bad", "note"]
+    }
+  ],
+  "dropped": [
+    {
+      "name": "no customer",
+      "change": {
+        "subscriberId": null
+      }
+    },
+    {
+      "name": "an empty customer",
+      "change": {
+        "subscriberId": " "
+      }
+    },
+    {
+      "name": "no address",
+      "change": {
+        "reportUrl": null
+      }
+    },
+    {
+      "name": "an address that is not https",
+      "change": {
+        "reportUrl": "http://acme.example/_fs/usage/reports"
+      }
+    },
+    {
+      "name": "an address that is not one",
+      "change": {
+        "reportUrl": "not an address"
+      }
+    },
+    {
+      "name": "a name that is not lowercase dotted words",
+      "change": {
+        "name": "Export Finished"
+      }
+    },
+    {
+      "name": "an empty name",
+      "change": {
+        "name": ""
+      }
+    },
+    {
+      "name": "a time before 1970",
+      "change": {
+        "at": -1
+      }
+    }
+  ],
+  "answers": [
+    {
+      "name": "accepted",
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "accepted": true
+          }
+        }
+      ],
+      "recorded": true
+    },
+    {
+      "name": "refused",
+      "responses": [
+        {
+          "status": 422,
+          "body": {
+            "error": {
+              "code": "report_invalid",
+              "message": "the events are malformed"
+            }
+          }
+        }
+      ],
+      "recorded": false,
+      "reason": "the platform returned HTTP 422 report_invalid"
+    },
+    {
+      "name": "sent again after the platform is busy",
+      "responses": [
+        {
+          "status": 503,
+          "body": {}
+        },
+        {
+          "status": 202,
+          "body": {
+            "accepted": true
+          }
+        }
+      ],
+      "recorded": true
+    },
+    {
+      "name": "sent again after too many requests",
+      "responses": [
+        {
+          "status": 429,
+          "body": {}
+        },
+        {
+          "status": 202,
+          "body": {
+            "accepted": true
+          }
+        }
+      ],
+      "recorded": true
+    }
+  ],
+  "dedupe": {
+    "about": "A dedupe key is the customer's own: the same name and key for the same customer is one event, and the same key for two customers is two. With a key, the event id is product-events.json idDerivation applied to the event's name and, in place of its dedupeKey, the customer's subscriber id, one line feed (U+000A) and the key: `subscriberId + \"\\n\" + dedupeKey`. The no-request track uses the subscriber id it is given. A request's track uses the subscriber id of the request's signed context; a request that names no customer records no event. Each case in `derived` gives the id of one (subscriberId, name, dedupeKey). An empty key is no key: with each dedupeKey in `fresh`, every event gets a fresh ULID, so tracking it twice gives two different ids.",
+    "derived": [
+      {
+        "subscriberId": "sub_customer_1",
+        "name": "sync.finished",
+        "dedupeKey": "2026-12-26",
+        "id": "28DQ44P1RZ7NAYQKDWDAWWCNRD"
+      },
+      {
+        "subscriberId": "sub_customer_2",
+        "name": "sync.finished",
+        "dedupeKey": "2026-12-26",
+        "id": "33T74GNWTFJYWBG9J1FE8F8RZ9"
+      },
+      {
+        "subscriberId": "sub_customer_1",
+        "name": "sync.finished",
+        "dedupeKey": "2026-12-26",
+        "id": "28DQ44P1RZ7NAYQKDWDAWWCNRD"
+      },
+      {
+        "subscriberId": "sub_customer_1",
+        "name": "sync.started",
+        "dedupeKey": "2026-12-26",
+        "id": "2WSG153954SXA5ZFPTQ6EHDGPC"
+      },
+      {
+        "subscriberId": "sub_customer_1",
+        "name": "sync.finished",
+        "dedupeKey": "é😀 \"1\"",
+        "id": "2JGSNVJKJ9YD4EZB4MR49KE140"
+      }
+    ],
+    "fresh": [
+      {
+        "case": "an empty key",
+        "dedupeKey": ""
+      }
+    ]
+  },
+  "fromRequest": {
+    "about": "The body for an event a request tracked: the request's own id beside the customer.",
+    "requestId": "req_01JGFJJZ000000000000000000",
+    "body": {
+      "eventsVersion": 1,
+      "subscriberId": "sub_customer_1",
+      "requestId": "req_01JGFJJZ000000000000000000",
+      "events": [
+        {
+          "id": "0EV7XXF28CSMWNXR1D12SRDZBE",
+          "name": "export.finished"
+        }
+      ]
+    }
+  }
+}
